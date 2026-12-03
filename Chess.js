@@ -244,7 +244,25 @@
         });
     };
 
+    // FireRat's shared (i) info button (credits, setup guide, donate). Optional: if it doesn't
+    // load within a few seconds, the panel is built without it.
+    const GAME_INFO_SRC = 'https://donate.firer.at/game-info.js';
+    let gameInfoPromise = null;
+    const loadGameInfo = () => {
+        gameInfoPromise = gameInfoPromise || new Promise((resolve) => {
+            if (window.FireGameInfo) return resolve(window.FireGameInfo);
+            const s = document.createElement('script');
+            s.src = GAME_INFO_SRC;
+            s.onload = () => resolve(window.FireGameInfo || null);
+            s.onerror = () => { console.warn('Chess: no info button (game-info.js did not load)'); resolve(null); };
+            setTimeout(() => resolve(window.FireGameInfo || null), 5000);
+            document.head.appendChild(s);
+        });
+        return gameInfoPromise;
+    };
+
     const loadDependencies = async () => {
+        loadGameInfo();
         const deps = [];
         // Load chess.js using the new module loader
         deps.push(loadChessModule());
@@ -522,6 +540,19 @@
             flexGrow: '1',
             backgroundColor: 'rgba(0,0,0,0)'
         });
+
+        // The (i) button, before the mute button.
+        const gameInfo = await loadGameInfo();
+        if (gameInfo) {
+            try {
+                const bs = config.boardScale;
+                state.info = await gameInfo.attach({
+                    panel, root: rootEl, header: headerRow, anchor: uiObj,
+                    anchorScale: uiScale.x * (bs && bs.x ? Math.abs(bs.x) : 1),
+                    game: 'Chess', guideUrl: 'https://chess.firer.at/'
+                });
+            } catch (e) { console.warn('Chess: could not add the info button', e); }
+        }
 
         const muteBtn = panel.CreateButton(headerRow);
         await muteBtn.Async();

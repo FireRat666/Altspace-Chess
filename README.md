@@ -9,7 +9,7 @@ To try it, open <https://chess.firer.at> in Altspace or Banter.
 ## Features
 
 - Full chess rules, with legal move checking
-- A floating panel showing whose turn it is, with seats, Reset and Mute
+- A floating panel showing whose turn it is, with seats, Reset, Mute and an (i) button: who made it, a link to the setup guide, and a Donate button that opens the donate panel in front of the game
 - Seat locking: claim White or Black so only you can move that side. While a game is under way, only its seated players can reset it (or anyone, once a seat is left idle or empty)
 - Switches itself off when you are far away, so it costs nothing elsewhere in the world
 - Several independent boards in one world
