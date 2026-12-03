@@ -551,7 +551,7 @@
                     anchorScale: uiScale.x * (bs && bs.x ? Math.abs(bs.x) : 1),
                     game: 'Chess', guideUrl: 'https://chess.firer.at/'
                 });
-            } catch (e) { console.warn('Chess: could not add the info button', e); }
+            } catch (e) { console.log('Chess: could not add the info button: ' + (e && e.message || e)); }
         }
 
         const muteBtn = panel.CreateButton(headerRow);
