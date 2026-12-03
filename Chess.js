@@ -549,6 +549,7 @@
                 state.info = await gameInfo.attach({
                     panel, root: rootEl, header: headerRow, anchor: uiObj,
                     anchorScale: uiScale.x * (bs && bs.x ? Math.abs(bs.x) : 1),
+                    mount: { parent: state.boardRoot, position: [uiPos.x, uiPos.y, uiPos.z], parentScale: bs && bs.x ? Math.abs(bs.x) : 1 },
                     game: 'Chess', guideUrl: 'https://chess.firer.at/'
                 });
             } catch (e) { console.log('Chess: could not add the info button: ' + (e && e.message || e)); }
