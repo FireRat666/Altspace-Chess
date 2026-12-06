@@ -246,7 +246,7 @@
 
     // FireRat's shared (i) info button (credits, setup guide, donate). Optional: if it doesn't
     // load within a few seconds, the panel is built without it.
-    const GAME_INFO_SRC = 'https://donate.firer.at/game-info.js';
+    const GAME_INFO_SRC = 'https://firer.at/donate/game-info.js';
     let gameInfoPromise = null;
     const loadGameInfo = () => {
         gameInfoPromise = gameInfoPromise || new Promise((resolve) => {
