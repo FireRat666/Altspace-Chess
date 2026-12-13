@@ -353,6 +353,7 @@
 
     function isPlayerPresent(uid) {
         if (!uid) return false;
+        if (String(uid) === 'ai') return true; // the AI player is always here
         const scene = BS.BanterScene.GetInstance();
         if (!scene) return false;
         if (scene.localUser && String(scene.localUser.uid) === String(uid)) return true;
@@ -363,7 +364,7 @@
     // A seat is idle when it is that side's turn and nothing has happened for lockTimeout seconds.
     // The player waiting for their opponent is never idle.
     function isSeatIdle(player, side) {
-        if (!player || !config.lockTimeout || config.lockTimeout <= 0) return false;
+        if (!player || player.ai || !config.lockTimeout || config.lockTimeout <= 0) return false;
         if (!chessGame || chessGame.chess.turn() !== side) return false;
         const lastAction = state.gameState?.lastActionTime;
         if (!lastAction) return false;
@@ -661,6 +662,21 @@
         if (typeof resetBtn.OnClick === 'function') resetBtn.OnClick(handleResetAction);
         else if (typeof resetBtn.On === 'function') resetBtn.On('click', handleResetAction);
 
+        const aiBtn = panel.CreateButton(actionsRow);
+        await aiBtn.Async();
+        if (aiBtn.parent && aiBtn.parent.SetStyles) {
+            aiBtn.parent.SetStyles({ backgroundColor: 'rgba(0,0,0,0)', backgroundImage: 'none' });
+        }
+        aiBtn.text = "VS AI";
+        aiBtn.SetStyles({
+            backgroundColor: '#6a1b9a', color: 'white', fontSize: '18px', fontWeight: 'bold',
+            paddingTop: '8px', paddingBottom: '8px', paddingLeft: '18px', paddingRight: '18px',
+            borderRadius: '8px', borderWidth: '0px', backgroundImage: 'none', marginRight: '12px'
+        });
+        const handleAIAction = () => { try { handleAIClick(); } catch (e) { console.error("Chess: AI button error", e); } };
+        if (typeof aiBtn.OnClick === 'function') aiBtn.OnClick(handleAIAction);
+        else if (typeof aiBtn.On === 'function') aiBtn.On('click', handleAIAction);
+
         // Notice / Feedback Label
         const noticeLabel = panel.CreateLabel(undefined, actionsRow);
         await noticeLabel.Async();
@@ -683,6 +699,7 @@
             whiteSeatBtn,
             blackSeatBtn,
             resetBtn,
+            aiBtn,
             muteBtn,
             noticeLabel,
             savedPos: uiPos,
@@ -714,6 +731,14 @@
                     backgroundColor: '#ffffff',
                     color: '#111111',
                     borderColor: currentTurn === 'w' ? '#4CAF50' : '#888888',
+                    borderWidth: currentTurn === 'w' ? '3px' : '2px'
+                });
+            } else if (white.ai) {
+                state.ui.whiteSeatBtn.text = `WHITE: ${white.name} [TAKE]`;
+                state.ui.whiteSeatBtn.SetStyles({
+                    backgroundColor: '#ede7f6',
+                    color: '#4a148c',
+                    borderColor: currentTurn === 'w' ? '#4CAF50' : '#7e57c2',
                     borderWidth: currentTurn === 'w' ? '3px' : '2px'
                 });
             } else if (localUidStr && String(white.uid) === localUidStr) {
@@ -763,6 +788,14 @@
                     borderColor: currentTurn === 'b' ? '#4CAF50' : '#666666',
                     borderWidth: currentTurn === 'b' ? '3px' : '2px'
                 });
+            } else if (black.ai) {
+                state.ui.blackSeatBtn.text = `BLACK: ${black.name} [TAKE]`;
+                state.ui.blackSeatBtn.SetStyles({
+                    backgroundColor: '#ede7f6',
+                    color: '#4a148c',
+                    borderColor: currentTurn === 'b' ? '#4CAF50' : '#7e57c2',
+                    borderWidth: currentTurn === 'b' ? '3px' : '2px'
+                });
             } else if (localUidStr && String(black.uid) === localUidStr) {
                 state.ui.blackSeatBtn.text = `BLACK: YOU (${black.name}) [LEAVE]`;
                 state.ui.blackSeatBtn.SetStyles({
@@ -801,6 +834,10 @@
         if (state.ui.muteBtn) {
             state.ui.muteBtn.text = sounds.muted ? "🔇" : "🔊";
         }
+        if (state.ui.aiBtn) {
+            const ai = (white && white.ai) || (black && black.ai);
+            state.ui.aiBtn.text = ai ? `AI: ${ai.toUpperCase()}` : "VS AI";
+        }
     }
 
     function handleWhiteSeatClick() {
@@ -816,10 +853,10 @@
         const whitePresent = white ? isPlayerPresent(white.uid) : false;
         const whiteIdle = white ? isSeatIdle(white, 'w') : false;
 
-        if (!white || !whitePresent || whiteIdle) {
+        if (!white || white.ai || !whitePresent || whiteIdle) {
             const newBlack = (black && String(black.uid) === localUidStr) ? null : black;
             updateSeats({ uid: localUidStr, name: local.name || "Player" }, newBlack);
-            showTurnNotice("You claimed White");
+            showTurnNotice(white && white.ai ? "You replaced the AI on White" : "You claimed White");
         } else if (String(white.uid) === localUidStr) {
             updateSeats(null, black);
             showTurnNotice("You left White");
@@ -841,10 +878,10 @@
         const blackPresent = black ? isPlayerPresent(black.uid) : false;
         const blackIdle = black ? isSeatIdle(black, 'b') : false;
 
-        if (!black || !blackPresent || blackIdle) {
+        if (!black || black.ai || !blackPresent || blackIdle) {
             const newWhite = (white && String(white.uid) === localUidStr) ? null : white;
             updateSeats(newWhite, { uid: localUidStr, name: local.name || "Player" });
-            showTurnNotice("You claimed Black");
+            showTurnNotice(black && black.ai ? "You replaced the AI on Black" : "You claimed Black");
         } else if (String(black.uid) === localUidStr) {
             updateSeats(white, null);
             showTurnNotice("You left Black");
@@ -873,7 +910,7 @@
         const black = state.gameState?.blackPlayer;
         const isGameActive = chessGame && chessGame.getFen() !== STARTING_FEN;
         const isGameOver = chessGame && (chessCheck('in_checkmate', 'isCheckmate') || chessCheck('in_draw', 'isDraw') || chessCheck('in_stalemate', 'isStalemate'));
-        const isSeatClaimed = !!(white || black);
+        const isSeatClaimed = !!((white && !white.ai) || (black && !black.ai));
 
         if (isSeatClaimed && isGameActive && !isGameOver) {
             const localUidStr = local && local.uid !== undefined ? String(local.uid) : null;
@@ -1544,6 +1581,262 @@
         return `${toMove}'s turn`;
     }
 
+    // --- AI ---
+    // Picks a move for the side to move in `chess` (a chess.js game, left as it was found).
+    // Returns a verbose chess.js move or null. Plain alpha-beta search over chess.js's own move
+    // list, scoring material and where the pieces stand; captures are followed to the end so it
+    // doesn't stop counting in the middle of an exchange.
+    //   easy: looks 1 move ahead with a lot of randomness: it blunders pieces now and then
+    //   medium: looks 2 moves ahead, a little randomness
+    //   hard: looks as far ahead as it can in about 1.5 seconds (usually 3-4 moves)
+    // Easy and medium stop after 0.8 seconds, so they are never slow.
+    // It doesn't know openings or endgame technique, so a club player will beat it.
+    const ChessAI = (() => {
+        const VALUE = { p: 100, n: 320, b: 330, r: 500, q: 900, k: 0 };
+        // Piece-square tables, from White's side, rank 8 first (as the board is drawn).
+        const PST = {
+            p: [0, 0, 0, 0, 0, 0, 0, 0, 50, 50, 50, 50, 50, 50, 50, 50, 10, 10, 20, 30, 30, 20, 10, 10, 5, 5, 10, 25, 25, 10, 5, 5,
+                0, 0, 0, 20, 20, 0, 0, 0, 5, -5, -10, 0, 0, -10, -5, 5, 5, 10, 10, -20, -20, 10, 10, 5, 0, 0, 0, 0, 0, 0, 0, 0],
+            n: [-50, -40, -30, -30, -30, -30, -40, -50, -40, -20, 0, 0, 0, 0, -20, -40, -30, 0, 10, 15, 15, 10, 0, -30, -30, 5, 15, 20, 20, 15, 5, -30,
+                -30, 0, 15, 20, 20, 15, 0, -30, -30, 5, 10, 15, 15, 10, 5, -30, -40, -20, 0, 5, 5, 0, -20, -40, -50, -40, -30, -30, -30, -30, -40, -50],
+            b: [-20, -10, -10, -10, -10, -10, -10, -20, -10, 0, 0, 0, 0, 0, 0, -10, -10, 0, 5, 10, 10, 5, 0, -10, -10, 5, 5, 10, 10, 5, 5, -10,
+                -10, 0, 10, 10, 10, 10, 0, -10, -10, 10, 10, 10, 10, 10, 10, -10, -10, 5, 0, 0, 0, 0, 5, -10, -20, -10, -10, -10, -10, -10, -10, -20],
+            r: [0, 0, 0, 0, 0, 0, 0, 0, 5, 10, 10, 10, 10, 10, 10, 5, -5, 0, 0, 0, 0, 0, 0, -5, -5, 0, 0, 0, 0, 0, 0, -5,
+                -5, 0, 0, 0, 0, 0, 0, -5, -5, 0, 0, 0, 0, 0, 0, -5, -5, 0, 0, 0, 0, 0, 0, -5, 0, 0, 0, 5, 5, 0, 0, 0],
+            q: [-20, -10, -10, -5, -5, -10, -10, -20, -10, 0, 0, 0, 0, 0, 0, -10, -10, 0, 5, 5, 5, 5, 0, -10, -5, 0, 5, 5, 5, 5, 0, -5,
+                0, 0, 5, 5, 5, 5, 0, -5, -10, 5, 5, 5, 5, 5, 0, -10, -10, 0, 5, 0, 0, 0, 0, -10, -20, -10, -10, -5, -5, -10, -10, -20],
+            k: [-30, -40, -40, -50, -50, -40, -40, -30, -30, -40, -40, -50, -50, -40, -40, -30, -30, -40, -40, -50, -50, -40, -40, -30, -30, -40, -40, -50, -50, -40, -40, -30,
+                -20, -30, -30, -40, -40, -30, -30, -20, -10, -20, -20, -20, -20, -20, -20, -10, 20, 20, 0, 0, 0, 0, 20, 20, 20, 30, 10, 0, 0, 10, 30, 20]
+        };
+        // Worth of `piece` of `color` on `square` ('e4'), for that colour.
+        const worth = (piece, color, square) => {
+            const file = square.charCodeAt(0) - 97, rank = square.charCodeAt(1) - 48;
+            const row = color === 'w' ? 8 - rank : rank - 1;
+            return VALUE[piece] + PST[piece][row * 8 + file];
+        };
+        // Score change for the side making move `m`.
+        const gain = m => {
+            let g = worth(m.promotion || m.piece, m.color, m.to) - worth(m.piece, m.color, m.from);
+            if (m.captured) {
+                const other = m.color === 'w' ? 'b' : 'w';
+                const at = m.flags.includes('e') ? m.to[0] + m.from[1] : m.to;
+                g += worth(m.captured, other, at);
+            }
+            if (m.flags.includes('k')) g += 30; // castling: the rook move isn't counted, so a small bonus instead
+            if (m.flags.includes('q')) g += 20;
+            return g;
+        };
+        // Score of the whole board for White.
+        const evaluate = chess => {
+            let s = 0;
+            const board = chess.board();
+            for (let row = 0; row < 8; row++) for (let file = 0; file < 8; file++) {
+                const p = board[row][file];
+                if (!p) continue;
+                const sq = String.fromCharCode(97 + file) + (8 - row);
+                s += p.color === 'w' ? worth(p.type, 'w', sq) : -worth(p.type, 'b', sq);
+            }
+            return s;
+        };
+        const call = (chess, oldName, newName) => typeof chess[newName] === 'function' ? chess[newName]() : chess[oldName]();
+        const MATE = 100000;
+        // Captures first, most valuable victim by least valuable attacker; promotions too.
+        const order = moves => moves.sort((a, b) =>
+            ((b.captured ? 10 * VALUE[b.captured] - VALUE[b.piece] : 0) + (b.promotion ? 800 : 0)) -
+            ((a.captured ? 10 * VALUE[a.captured] - VALUE[a.piece] : 0) + (a.promotion ? 800 : 0)));
+        let deadline = Infinity, timedOut = false, nodes = 0;
+        const tick = () => { if ((++nodes & 127) === 0 && Date.now() > deadline) timedOut = true; return timedOut; };
+        // Only captures, until things are quiet. `score` is for the side to move.
+        const quiesce = (chess, score, alpha, beta, depth) => {
+            if (tick()) return 0;
+            if (score >= beta) return score;
+            if (score > alpha) alpha = score;
+            if (depth <= 0) return score;
+            const caps = order(chess.moves({ verbose: true }).filter(m => m.captured || m.promotion));
+            for (const m of caps) {
+                const g = gain(m);
+                chess.move(m);
+                const v = -quiesce(chess, -(score + g), -beta, -alpha, depth - 1);
+                chess.undo();
+                if (timedOut) return 0;
+                if (v >= beta) return v;
+                if (v > alpha) alpha = v;
+            }
+            return alpha;
+        };
+        const search = (chess, score, depth, alpha, beta, ply) => {
+            if (tick()) return 0;
+            const moves = chess.moves({ verbose: true });
+            if (!moves.length) return call(chess, 'in_check', 'isCheck') ? -MATE + ply : 0;
+            if (call(chess, 'insufficient_material', 'isInsufficientMaterial')) return 0;
+            if (depth <= 0) return quiesce(chess, score, alpha, beta, 4);
+            let best = -Infinity;
+            for (const m of order(moves)) {
+                const g = gain(m);
+                chess.move(m);
+                const v = -search(chess, -(score + g), depth - 1, -beta, -alpha, ply + 1);
+                chess.undo();
+                if (timedOut) return 0;
+                if (v > best) best = v;
+                if (v > alpha) alpha = v;
+                if (alpha >= beta) break;
+            }
+            return best;
+        };
+        // Every move with its score at `depth`, best first; null if time ran out. Unless `exact`,
+        // only the best move's score is exact (the others are only shown to be worse), which is faster.
+        const rootScores = (chess, depth, exact, first) => {
+            const base = evaluate(chess) * (chess.turn() === 'w' ? 1 : -1);
+            const moves = order(chess.moves({ verbose: true }));
+            if (first) moves.sort((a, b) => (b.san === first ? 1 : 0) - (a.san === first ? 1 : 0));
+            const out = [];
+            let alpha = -Infinity;
+            for (const m of moves) {
+                const g = gain(m);
+                chess.move(m);
+                const v = -search(chess, -(base + g), depth - 1, -Infinity, exact ? Infinity : -alpha + 1, 1);
+                chess.undo();
+                if (timedOut) return null;
+                out.push({ m, v });
+                if (v > alpha) alpha = v;
+            }
+            return out.sort((a, b) => b.v - a.v);
+        };
+        const pickNoisy = (scored, noise) => {
+            let best = null, bestV = -Infinity;
+            for (const s of scored) {
+                const v = s.v + (Math.random() * 2 - 1) * noise;
+                if (v > bestV) { bestV = v; best = s.m; }
+            }
+            return best;
+        };
+        return {
+            choose(chess, level) {
+                const moves = chess.moves({ verbose: true });
+                if (!moves.length) return null;
+                if (level === 'easy' && Math.random() < 0.25) return moves[Math.floor(Math.random() * moves.length)];
+                // Each level thinks for at most this long; a search cut short keeps the last full answer.
+                deadline = Date.now() + (level === 'hard' ? 1500 : 800);
+                timedOut = false;
+                let scored = rootScores(chess, 1, true);
+                if (scored && level === 'medium') scored = rootScores(chess, 2, true) || scored;
+                if (scored && level === 'hard') {
+                    for (let depth = 2; depth <= 8; depth++) {
+                        const r = rootScores(chess, depth, false, scored[0].m.san);
+                        if (!r) break;
+                        scored = r;
+                        if (Math.abs(scored[0].v) > MATE / 2) break;
+                    }
+                }
+                deadline = Infinity; timedOut = false;
+                if (!scored) return order(moves)[0]; // no time even for 1 move ahead: best capture, if any
+                if (level === 'easy') return pickNoisy(scored, 150);
+                if (level === 'medium') return pickNoisy(scored, 25);
+                return scored[0].m;
+            }
+        };
+    })();
+
+    // --- AI player ---
+    // VS AI puts the AI in a free seat ({ uid: 'ai', name, ai: level } in whitePlayer/blackPlayer,
+    // so everyone sees it), then steps through the levels, then removes it. Exactly one client plays
+    // for it: the human seated opposite, or the lowest uid in the space when nobody is seated. Anyone
+    // can click the AI's seat to take it over.
+    const AI_LEVELS = ['easy', 'medium', 'hard'];
+    const aiName = level => `AI (${level.charAt(0).toUpperCase()}${level.slice(1)})`;
+    const aiSeat = level => ({ uid: 'ai', name: aiName(level), ai: level });
+
+    function handleAIClick() {
+        const local = getLocalUser();
+        if (!local || local.uid === undefined) return showTurnNotice("Could not determine your user ID");
+        const me = String(local.uid);
+        const white = state.gameState?.whitePlayer || null;
+        const black = state.gameState?.blackPlayer || null;
+        const humans = [white, black].filter(p => p && !p.ai && isPlayerPresent(p.uid));
+        const isGameActive = chessGame && chessGame.getFen() !== STARTING_FEN;
+        if (isGameActive && humans.length && !humans.some(p => String(p.uid) === me) && !isSpaceHost()) {
+            return showTurnNotice("Only the seated players can change the AI");
+        }
+        if ((white && white.ai) || (black && black.ai)) {
+            const current = (white && white.ai) || black.ai;
+            const next = AI_LEVELS[AI_LEVELS.indexOf(current) + 1];
+            const seat = next ? aiSeat(next) : null;
+            if (white && white.ai) updateSeats(seat, black); else updateSeats(white, seat);
+            return showTurnNotice(next ? `AI is now ${next}` : "AI removed");
+        }
+        const free = p => !p || !isPlayerPresent(p.uid);
+        // Seated: the AI takes the other side. Not seated: it plays Black, so you can go first.
+        if (white && String(white.uid) === me) {
+            if (!free(black)) return showTurnNotice("No free seat for the AI");
+            updateSeats(white, aiSeat(AI_LEVELS[0]));
+        } else if (black && String(black.uid) === me) {
+            if (!free(white)) return showTurnNotice("No free seat for the AI");
+            updateSeats(aiSeat(AI_LEVELS[0]), black);
+        } else if (free(black)) {
+            updateSeats(white, aiSeat(AI_LEVELS[0]));
+        } else if (free(white)) {
+            updateSeats(aiSeat(AI_LEVELS[0]), black);
+        } else {
+            return showTurnNotice("No free seat for the AI");
+        }
+        showTurnNotice(`${aiName(AI_LEVELS[0])} joined`);
+    }
+
+    // The one client that plays for the AI: the first human seated, else the lowest uid here.
+    function chessAIDriver() {
+        const scene = BS.BanterScene.GetInstance();
+        const seats = [state.gameState?.whitePlayer, state.gameState?.blackPlayer];
+        const human = seats.find(p => p && !p.ai && isPlayerPresent(p.uid));
+        if (human) return String(human.uid);
+        const uids = Object.keys(scene.users || {}).map(String);
+        const me = localUid();
+        if (me && !uids.includes(me)) uids.push(me);
+        return uids.sort()[0] || null;
+    }
+
+    // On the AI's turn the driver waits a moment, then thinks and plays, unless something changed
+    // meanwhile. Rechecked on every state and every 2 seconds.
+    const chessAI = { timer: null, pending: null, at: 0 };
+    function checkChessAI() {
+        if (!chessGame || !state.gameState) return;
+        const side = chessGame.chess.turn();
+        const seat = side === 'w' ? state.gameState.whitePlayer : state.gameState.blackPlayer;
+        const over = chessGame.chess.moves().length === 0;
+        if (!seat || !seat.ai || over || chessAIDriver() !== localUid()) {
+            clearTimeout(chessAI.timer);
+            chessAI.timer = null;
+            chessAI.pending = null;
+            return;
+        }
+        const tag = `${chessGame.getFen()}|${seat.ai}`;
+        if (chessAI.pending === tag && Date.now() - chessAI.at < 10000) return;
+        clearTimeout(chessAI.timer);
+        chessAI.pending = tag;
+        chessAI.at = Date.now();
+        chessAI.timer = setTimeout(() => {
+            chessAI.timer = null;
+            const nowSeat = chessGame.chess.turn() === 'w' ? state.gameState?.whitePlayer : state.gameState?.blackPlayer;
+            if (!nowSeat || !nowSeat.ai || `${chessGame.getFen()}|${nowSeat.ai}` !== tag) return;
+            try { playChessAI(side, nowSeat.ai); } catch (e) { console.error("Chess: AI move failed", e); }
+        }, 600 + Math.random() * 400);
+    }
+
+    function playChessAI(side, level) {
+        const move = ChessAI.choose(chessGame.chess, level);
+        if (!move || chessGame.chess.turn() !== side) return;
+        if (!chessGame.makeMove({ from: move.from, to: move.to, promotion: move.promotion || 'q' })) return;
+        const boardState = stampMove({
+            ...(state.lastSpaceState || {}),
+            fen: chessGame.getFen(),
+            lastActionTime: Date.now()
+        }, side);
+        boardState.lastMove.uid = 'ai'; // not the driver's own move, so their turn cooldown doesn't apply
+        saveState(boardState);
+        syncBoard();
+        clearSelection();
+        updateModernUI();
+    }
+
     function handleSquareClick(squareId) {
         const game = chessGame;
         const side = game.chess.turn();
@@ -1551,6 +1844,11 @@
         const localUidStr = local && local.uid !== undefined ? String(local.uid) : null;
         const white = state.gameState?.whitePlayer;
         const black = state.gameState?.blackPlayer;
+        const seatToMove = side === 'w' ? white : black;
+        if (seatToMove && seatToMove.ai) {
+            showTurnNotice("The AI is thinking...");
+            return;
+        }
 
         // Seat check: if a seat is claimed, only the seated player can move for that side.
         // If the player disconnected or is idle (>90s), allow another player to take over.
@@ -1672,6 +1970,7 @@
                             syncBoard();
                         }
                         updateModernUI();
+                        checkChessAI();
                     } catch (err) {
                         console.error("Error parsing game state:", err);
                     }
@@ -1734,6 +2033,8 @@
         await syncBoard();
         updateModernUI();
         startSounds();
+        setInterval(checkChessAI, 2000); // a driver who left is replaced; a lost AI move is retried
+        checkChessAI();
         
         // The board is now synced only through space state changes.
     }
