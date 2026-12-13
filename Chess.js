@@ -221,27 +221,17 @@
         });
     };
 
-    // New function to load chess.js as an ES Module and expose its Chess export globally
-    const loadChessModule = () => {
-        return new Promise((resolve, reject) => {
-            const s = document.createElement('script');
-            s.src = 'https://cdnjs.cloudflare.com/ajax/libs/chess.js/0.13.4/chess.min.js';
-            s.type = 'module'; // Crucial: load as an ES Module
-            s.onload = async () => {
-                try {
-                    // Dynamic import the module to access its named exports
-                    const module = await import(s.src);
-                    // Assign the Chess constructor from the module's exports to the global window object
-                    window.Chess = module.Chess;
-                    resolve();
-                } catch (e) {
-                    console.error("Error dynamically importing chess.js module:", e);
-                    reject(e);
-                }
-            };
-            s.onerror = reject;
-            document.head.appendChild(s);
-        });
+    // Loads chess.js (1.4.0, kept in this repo at js/chess.js next to Chess.js) as an ES module
+    // and exposes its Chess export globally.
+    const loadChessModule = async () => {
+        const src = new URL('js/chess.js', scriptSrc || window.location.href).href;
+        try {
+            window.Chess = (await import(src)).Chess;
+        } catch (e) {
+            // e.g. the host doesn't send CORS headers for module scripts: fall back to the CDN copy.
+            console.warn("Couldn't import the local chess.js, using the CDN copy:", e);
+            window.Chess = (await import('https://cdn.jsdelivr.net/npm/chess.js@1.4.0/+esm')).Chess;
+        }
     };
 
     // FireRat's shared (i) info button (credits, setup guide, donate). Optional: if it doesn't
@@ -298,7 +288,8 @@
             return false;
         }
         receiveMove(move) {
-            const result = this.chess.move(move);
+            let result = null;
+            try { result = this.chess.move(move); } catch (e) { console.warn("Invalid move:", move); }
             if (result && this.onMoveCallback) this.onMoveCallback(result);
         }
         getFen() { return this.chess.fen(); }
@@ -379,7 +370,22 @@
         return actionAge(lastAction) > (config.lockTimeout * 1000);
     }
 
+    // Every write is marked, so we can tell if it never came back from the space: two people moving
+    // at the same moment both write the whole state, and only the last write stays.
+    const sentWrite = { id: null, confirmed: false, timer: null };
+    function confirmWrite(gameState) {
+        if (sentWrite.id && gameState && gameState.writeId === sentWrite.id) sentWrite.confirmed = true;
+    }
     function saveState(boardState) {
+        const writeId = Math.random().toString(36).slice(2, 10);
+        boardState.writeId = writeId;
+        sentWrite.id = writeId;
+        sentWrite.confirmed = false;
+        clearTimeout(sentWrite.timer);
+        sentWrite.timer = setTimeout(() => {
+            if (sentWrite.id === writeId && !sentWrite.confirmed) showTurnNotice("Your move was lost: someone moved at the same time");
+            sentWrite.id = null;
+        }, 5000);
         state.lastSpaceState = boardState;
         state.gameState = boardState;
         const stateKey = 'chess_game_' + config.instance;
@@ -2022,6 +2028,7 @@
                         const gameState = JSON.parse(val);
                         state.gameState = gameState;
                         state.lastSpaceState = gameState;
+                        confirmWrite(gameState);
                         loadLastMove(gameState);
                         console.log("Syncing game state from space:", gameState);
                         if (gameState.fen === 'reset') {
