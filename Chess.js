@@ -363,12 +363,20 @@
 
     // A seat is idle when it is that side's turn and nothing has happened for lockTimeout seconds.
     // The player waiting for their opponent is never idle.
+    // lastActionTime comes from the clock of whoever wrote it, and players' clocks can be minutes apart.
+    // So its age is counted on this device's clock, from when this device first saw it.
+    const actionSeen = { ts: null, at: 0 };
+    function actionAge(ts) {
+        if (actionSeen.ts !== ts) { actionSeen.ts = ts; actionSeen.at = Date.now(); }
+        return Date.now() - actionSeen.at;
+    }
+
     function isSeatIdle(player, side) {
         if (!player || player.ai || !config.lockTimeout || config.lockTimeout <= 0) return false;
         if (!chessGame || chessGame.chess.turn() !== side) return false;
         const lastAction = state.gameState?.lastActionTime;
         if (!lastAction) return false;
-        return (Date.now() - lastAction) > (config.lockTimeout * 1000);
+        return actionAge(lastAction) > (config.lockTimeout * 1000);
     }
 
     function saveState(boardState) {
@@ -453,6 +461,11 @@
     }
 
     // --- Modern UI Panel (BanterUI) & Game Controls ---
+    // The piece a pawn promotes to: q, r, b or n. Set with the PROMOTE button.
+    let promoteTo = 'q';
+    const PROMOTE_NAMES = { q: 'QUEEN', r: 'ROOK', b: 'BISHOP', n: 'KNIGHT' };
+    const promoteText = () => `PROMOTE: ${promoteTo.toUpperCase()}`;
+
     async function buildModernUI() {
         if (config.hideUI) return;
 
@@ -676,6 +689,27 @@
         const handleAIAction = () => { try { handleAIClick(); } catch (e) { console.error("Chess: AI button error", e); } };
         if (typeof aiBtn.OnClick === 'function') aiBtn.OnClick(handleAIAction);
         else if (typeof aiBtn.On === 'function') aiBtn.On('click', handleAIAction);
+
+        // Which piece your pawns become when they reach the far rank (each player sets their own).
+        const promoteBtn = panel.CreateButton(actionsRow);
+        await promoteBtn.Async();
+        if (promoteBtn.parent && promoteBtn.parent.SetStyles) {
+            promoteBtn.parent.SetStyles({ backgroundColor: 'rgba(0,0,0,0)', backgroundImage: 'none' });
+        }
+        promoteBtn.text = promoteText();
+        promoteBtn.SetStyles({
+            backgroundColor: '#00695c', color: 'white', fontSize: '18px', fontWeight: 'bold',
+            paddingTop: '8px', paddingBottom: '8px', paddingLeft: '14px', paddingRight: '14px',
+            borderRadius: '8px', borderWidth: '0px', backgroundImage: 'none', marginRight: '12px'
+        });
+        const handlePromoteAction = () => {
+            const order = ['q', 'r', 'b', 'n'];
+            promoteTo = order[(order.indexOf(promoteTo) + 1) % order.length];
+            promoteBtn.text = promoteText();
+            showTurnNotice(`Pawns now promote to a ${PROMOTE_NAMES[promoteTo].toLowerCase()}`);
+        };
+        if (typeof promoteBtn.OnClick === 'function') promoteBtn.OnClick(handlePromoteAction);
+        else if (typeof promoteBtn.On === 'function') promoteBtn.On('click', handlePromoteAction);
 
         // Notice / Feedback Label
         const noticeLabel = panel.CreateLabel(undefined, actionsRow);
@@ -1386,6 +1420,7 @@
         const prev = sounds.prev;
         sounds.prev = JSON.parse(key);
         sounds.prevKey = key;
+        if (prev) { try { noteLastMove(prev, sounds.prev); } catch (e) { console.warn("Last move marker error", e); } }
         if (sounds.live && prev) {
             try { chooseSounds(prev, sounds.prev); } catch (e) { console.warn("Sound error", e); }
         }
@@ -1893,7 +1928,7 @@
             return;
         }
 
-        const move = { from: state.selectedSquare, to: squareId, promotion: 'q' };
+        const move = { from: state.selectedSquare, to: squareId, promotion: promoteTo };
         if (game.makeMove(move)) {
             const fen = game.getFen();
             const currentData = state.lastSpaceState || {};
@@ -1926,6 +1961,34 @@
                 if (state.tiles[id]) setMaterialColor(state.tiles[id], isWhite ? COLORS.white : COLORS.black);
             }
         }
+        for (const id of lastMoveSquares) {
+            if (state.tiles[id]) setMaterialColor(state.tiles[id], COLORS.highlight);
+        }
+    }
+
+    // --- Last move ---
+    // The squares of the last move (both king and rook when castling) are tinted, so everyone can see
+    // what just happened. Worked out by comparing each new position with the one before (see
+    // soundForState), so after joining it shows from the next move. A position change also clears any
+    // selection made on the old position.
+    let lastMoveSquares = [];
+    function noteLastMove(prev, next) {
+        if (!prev.fen || !next.fen) return;
+        const a = fenSquares(prev.fen), b = fenSquares(next.fen);
+        if (a === b) return;
+        const id = i => 'abcdefgh'[i % 8] + (8 - Math.floor(i / 8));
+        const isWhite = ch => ch !== '.' && ch === ch.toUpperCase();
+        const to = [], from = [];
+        for (let i = 0; i < 64; i++) {
+            if (a[i] === b[i]) continue;
+            if (b[i] !== '.') to.push(i);
+            else from.push(i);
+        }
+        // A reset or a jump of several moves: no single move to show.
+        if (to.length === 0 || to.length > 2) { lastMoveSquares = []; clearSelection(); return; }
+        const mover = isWhite(b[to[0]]);
+        lastMoveSquares = [...from.filter(i => isWhite(a[i]) === mover), ...to].map(id);
+        clearSelection();
     }
 
     async function getSpaceStateValue(key) {
