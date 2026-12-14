@@ -372,20 +372,24 @@
 
     // Every write is marked, so we can tell if it never came back from the space: two people moving
     // at the same moment both write the whole state, and only the last write stays.
-    const sentWrite = { id: null, confirmed: false, timer: null };
+    // Each write keeps its own deadline. Seeing a later write of ours also settles the earlier ones,
+    // since each write is built on top of the ones before it.
+    const sentWrites = [];
     function confirmWrite(gameState) {
-        if (sentWrite.id && gameState && gameState.writeId === sentWrite.id) sentWrite.confirmed = true;
+        const k = gameState ? sentWrites.findIndex(w => w.id === gameState.writeId) : -1;
+        if (k >= 0) for (const w of sentWrites.splice(0, k + 1)) clearTimeout(w.timer);
     }
     function saveState(boardState) {
         const writeId = Math.random().toString(36).slice(2, 10);
         boardState.writeId = writeId;
-        sentWrite.id = writeId;
-        sentWrite.confirmed = false;
-        clearTimeout(sentWrite.timer);
-        sentWrite.timer = setTimeout(() => {
-            if (sentWrite.id === writeId && !sentWrite.confirmed) showTurnNotice("Your move was lost: someone moved at the same time");
-            sentWrite.id = null;
+        const entry = { id: writeId };
+        entry.timer = setTimeout(() => {
+            const k = sentWrites.indexOf(entry);
+            if (k < 0) return;
+            sentWrites.splice(k, 1);
+            showTurnNotice("Your move was lost: someone moved at the same time");
         }, 5000);
+        sentWrites.push(entry);
         state.lastSpaceState = boardState;
         state.gameState = boardState;
         const stateKey = 'chess_game_' + config.instance;
@@ -1858,6 +1862,7 @@
             chessAI.timer = null;
             const nowSeat = chessGame.chess.turn() === 'w' ? state.gameState?.whitePlayer : state.gameState?.blackPlayer;
             if (!nowSeat || !nowSeat.ai || `${chessGame.getFen()}|${nowSeat.ai}` !== tag) return;
+            if (chessAIDriver() !== localUid()) return; // someone else drives the AI now
             try { playChessAI(side, nowSeat.ai); } catch (e) { console.error("Chess: AI move failed", e); }
         }, 600 + Math.random() * 400);
     }
