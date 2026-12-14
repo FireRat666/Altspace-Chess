@@ -358,12 +358,16 @@
     // So its age is counted on this device's clock, from when this device first saw it.
     // noteAction is called whenever a state enters the game (loaded, received or written here);
     // actionAge only reads, and counts a timestamp this device hasn't noted yet as just seen.
-    const actionSeen = { ts: null, at: 0 };
+    // Each timestamp keeps the time it was first seen, so going back to a saved state (after a lost
+    // write) doesn't restart its idle timer.
+    const actionSeen = new Map(); // ts -> when this device first saw it
     function noteAction(ts) {
-        if (ts && actionSeen.ts !== ts) { actionSeen.ts = ts; actionSeen.at = Date.now(); }
+        if (!ts || actionSeen.has(ts)) return;
+        actionSeen.set(ts, Date.now());
+        if (actionSeen.size > 20) actionSeen.delete(actionSeen.keys().next().value);
     }
     function actionAge(ts) {
-        return actionSeen.ts === ts ? Date.now() - actionSeen.at : 0;
+        return actionSeen.has(ts) ? Date.now() - actionSeen.get(ts) : 0;
     }
 
     function isSeatIdle(player, side) {
@@ -1607,14 +1611,17 @@
     function loadSavedGame(gameState) {
         if (gameState.fen === 'reset') { chessGame.reset(); return; }
         if (!gameState.fen) return;
-        const c = chessGame.chess;
         if (gameState.pgn) {
+            // Tried on a spare engine first: the game only changes once the PGN is known to lead to the
+            // saved position (the whole FEN: castling, en passant and move counters too).
+            const replay = c => { if (typeof c.loadPgn === 'function') c.loadPgn(gameState.pgn); else c.load_pgn(gameState.pgn); };
             try {
-                if (typeof c.loadPgn === 'function') c.loadPgn(gameState.pgn); else c.load_pgn(gameState.pgn);
-                if (fenSquares(c.fen()) === fenSquares(gameState.fen) && c.turn() === gameState.fen.split(' ')[1]) return;
+                const t = new Chess();
+                replay(t);
+                if (t.fen() === gameState.fen) { replay(chessGame.chess); return; }
             } catch (e) { console.warn("Chess: saved PGN didn't load, using the FEN", e); }
         }
-        chessGame.loadFen(gameState.fen);
+        chessGame.loadFen(gameState.fen); // keeps the current game if the FEN is invalid
     }
 
     function fenSquares(fen) {
@@ -1794,7 +1801,7 @@
             if (tick()) return 0;
             const moves = chess.moves({ verbose: true });
             if (!moves.length) return call(chess, 'in_check', 'isCheck') ? -MATE + ply : 0;
-            if (call(chess, 'insufficient_material', 'isInsufficientMaterial')) return 0;
+            if (call(chess, 'in_draw', 'isDraw')) return 0; // insufficient material, threefold, fifty moves
             if (depth <= 0) return quiesce(chess, score, alpha, beta, 4);
             let best = -Infinity;
             for (const m of order(moves)) {
@@ -1975,6 +1982,8 @@
         const white = state.gameState?.whitePlayer;
         const black = state.gameState?.blackPlayer;
         const seatToMove = side === 'w' ? white : black;
+        // A drawn game (repetition, fifty moves, insufficient material) still has legal moves: stop here.
+        if (chessCheck('game_over', 'isGameOver')) { showTurnNotice("The game is over. Press Reset for a new one"); return; }
         if (seatToMove && seatToMove.ai) {
             if (!chessCheck('game_over', 'isGameOver')) showTurnNotice("The AI is thinking...");
             return;
