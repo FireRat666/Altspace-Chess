@@ -356,10 +356,14 @@
     // The player waiting for their opponent is never idle.
     // lastActionTime comes from the clock of whoever wrote it, and players' clocks can be minutes apart.
     // So its age is counted on this device's clock, from when this device first saw it.
+    // noteAction is called whenever a state enters the game (loaded, received or written here);
+    // actionAge only reads, and counts a timestamp this device hasn't noted yet as just seen.
     const actionSeen = { ts: null, at: 0 };
+    function noteAction(ts) {
+        if (ts && actionSeen.ts !== ts) { actionSeen.ts = ts; actionSeen.at = Date.now(); }
+    }
     function actionAge(ts) {
-        if (actionSeen.ts !== ts) { actionSeen.ts = ts; actionSeen.at = Date.now(); }
-        return Date.now() - actionSeen.at;
+        return actionSeen.ts === ts ? Date.now() - actionSeen.at : 0;
     }
 
     function isSeatIdle(player, side) {
@@ -370,30 +374,71 @@
         return actionAge(lastAction) > (config.lockTimeout * 1000);
     }
 
-    // Every write is marked, so we can tell if it never came back from the space: two people moving
-    // at the same moment both write the whole state, and only the last write stays.
-    // Each write keeps its own deadline. Seeing a later write of ours also settles the earlier ones,
-    // since each write is built on top of the ones before it.
+    // Every write is marked, so we can tell if it never came back from the space: two people writing
+    // at the same moment both write the whole state, and only the last write stays. A write is built
+    // on state.lastSpaceState, so it carries the writeId of the state it was built on: when it comes
+    // back it settles itself and the writes of ours it was built on, but not one that was replaced
+    // by someone else's state before it was built.
     const sentWrites = [];
+    const LOST = {
+        move: "Your move didn't go through: someone else wrote at the same moment. Make it again",
+        aimove: "The AI's move didn't go through. It will move again",
+        seats: "Your seat change didn't go through. Try again",
+        ai: "The VS AI change didn't go through. Press VS AI again",
+        reset: "The reset didn't go through. Press RESET again"
+    };
     function confirmWrite(gameState) {
-        const k = gameState ? sentWrites.findIndex(w => w.id === gameState.writeId) : -1;
-        if (k >= 0) for (const w of sentWrites.splice(0, k + 1)) clearTimeout(w.timer);
+        const hit = gameState && gameState.writeId ? sentWrites.find(w => w.id === gameState.writeId) : null;
+        if (!hit) return;
+        const settled = new Set([hit.id, ...hit.covers]);
+        for (let k = sentWrites.length - 1; k >= 0; k--) {
+            if (settled.has(sentWrites[k].id)) { clearTimeout(sentWrites[k].timer); sentWrites.splice(k, 1); }
+        }
     }
-    function saveState(boardState) {
+    function saveState(boardState, kind = 'move') {
+        const builtOn = boardState.writeId;
+        const base = builtOn ? sentWrites.find(w => w.id === builtOn) : null;
         const writeId = Math.random().toString(36).slice(2, 10);
         boardState.writeId = writeId;
-        const entry = { id: writeId };
+        const entry = { id: writeId, kind, covers: base ? [builtOn, ...base.covers] : [] };
         entry.timer = setTimeout(() => {
             const k = sentWrites.indexOf(entry);
             if (k < 0) return;
             sentWrites.splice(k, 1);
-            showTurnNotice("Your move was lost: someone moved at the same time");
+            showTurnNotice(LOST[kind] || LOST.move);
+            if (!sentWrites.length) reloadFromSpace(); // the board was already changed here: show the saved game again
         }, 5000);
         sentWrites.push(entry);
+        noteAction(boardState.lastActionTime);
         state.lastSpaceState = boardState;
         state.gameState = boardState;
         const stateKey = 'chess_game_' + config.instance;
         BS.BanterScene.GetInstance().SetPublicSpaceProps({ [stateKey]: JSON.stringify(boardState) });
+    }
+    // Applies the game state saved in the space, as the space-state listener does.
+    function applySpaceState(gameState) {
+        state.gameState = gameState;
+        state.lastSpaceState = gameState;
+        noteAction(gameState.lastActionTime);
+        confirmWrite(gameState);
+        loadLastMove(gameState);
+        if (gameState.fen === 'reset') {
+            chessGame.reset();
+            syncBoard();
+            clearSelection();
+        } else if (gameState.fen) {
+            chessGame.loadFen(gameState.fen);
+            syncBoard();
+        }
+        updateModernUI();
+        checkChessAI();
+    }
+    function reloadFromSpace() {
+        const s = BS.BanterScene.GetInstance().spaceState;
+        const key = 'chess_game_' + config.instance;
+        const val = (s.public && s.public[key]) || (s.protected && s.protected[key]);
+        if (!val) return;
+        try { applySpaceState(JSON.parse(val)); } catch (e) { console.error("Chess: reload failed", e); }
     }
 
     const SOUND_FILES = { move: 3, capture: 2, castle: 1, check: 1, promote: 1, win: 1, draw: 1, reset: 1 };
@@ -934,7 +979,7 @@
         }
     }
 
-    function updateSeats(whitePlayer, blackPlayer) {
+    function updateSeats(whitePlayer, blackPlayer, kind = 'seats') {
         const fen = chessGame.getFen();
         const currentData = state.lastSpaceState || {};
         const newState = {
@@ -944,7 +989,7 @@
             blackPlayer: blackPlayer || null,
             lastActionTime: Date.now()
         };
-        saveState(newState);
+        saveState(newState, kind);
         updateModernUI();
     }
 
@@ -982,7 +1027,7 @@
             lastMove: null,
             lastActionTime: Date.now()
         };
-        saveState(boardState);
+        saveState(boardState, 'reset');
 
         console.log("Optimistically resetting local board.");
         chessGame.reset();
@@ -1806,21 +1851,21 @@
             const current = (white && white.ai) || black.ai;
             const next = AI_LEVELS[AI_LEVELS.indexOf(current) + 1];
             const seat = next ? aiSeat(next) : null;
-            if (white && white.ai) updateSeats(seat, black); else updateSeats(white, seat);
+            if (white && white.ai) updateSeats(seat, black, 'ai'); else updateSeats(white, seat, 'ai');
             return showTurnNotice(next ? `AI is now ${next}` : "AI removed");
         }
         const free = p => !p || !isPlayerPresent(p.uid);
         // Seated: the AI takes the other side. Not seated: it plays Black, so you can go first.
         if (white && String(white.uid) === me) {
             if (!free(black)) return showTurnNotice("No free seat for the AI");
-            updateSeats(white, aiSeat(AI_LEVELS[0]));
+            updateSeats(white, aiSeat(AI_LEVELS[0]), 'ai');
         } else if (black && String(black.uid) === me) {
             if (!free(white)) return showTurnNotice("No free seat for the AI");
-            updateSeats(aiSeat(AI_LEVELS[0]), black);
+            updateSeats(aiSeat(AI_LEVELS[0]), black, 'ai');
         } else if (free(black)) {
-            updateSeats(white, aiSeat(AI_LEVELS[0]));
+            updateSeats(white, aiSeat(AI_LEVELS[0]), 'ai');
         } else if (free(white)) {
-            updateSeats(aiSeat(AI_LEVELS[0]), black);
+            updateSeats(aiSeat(AI_LEVELS[0]), black, 'ai');
         } else {
             return showTurnNotice("No free seat for the AI");
         }
@@ -1846,8 +1891,9 @@
         if (!chessGame || !state.gameState) return;
         const side = chessGame.chess.turn();
         const seat = side === 'w' ? state.gameState.whitePlayer : state.gameState.blackPlayer;
-        const over = chessGame.chess.moves().length === 0;
-        if (!seat || !seat.ai || over || chessAIDriver() !== localUid()) {
+        // Checked in this order so a human's turn costs no move generation; game over includes draws
+        // (stalemate, repetition, the 50-move rule, too little material).
+        if (!seat || !seat.ai || chessAIDriver() !== localUid() || chessCheck('game_over', 'isGameOver')) {
             clearTimeout(chessAI.timer);
             chessAI.timer = null;
             chessAI.pending = null;
@@ -1862,14 +1908,16 @@
             chessAI.timer = null;
             const nowSeat = chessGame.chess.turn() === 'w' ? state.gameState?.whitePlayer : state.gameState?.blackPlayer;
             if (!nowSeat || !nowSeat.ai || `${chessGame.getFen()}|${nowSeat.ai}` !== tag) return;
-            if (chessAIDriver() !== localUid()) return; // someone else drives the AI now
+            if (chessAIDriver() !== localUid() || chessCheck('game_over', 'isGameOver')) return; // someone else drives the AI now, or the game ended
             try { playChessAI(side, nowSeat.ai); } catch (e) { console.error("Chess: AI move failed", e); }
         }, 600 + Math.random() * 400);
     }
 
     function playChessAI(side, level) {
+        const fenBefore = chessGame.getFen();
         const move = ChessAI.choose(chessGame.chess, level);
-        if (!move || chessGame.chess.turn() !== side) return;
+        // Only play it on the position it was found for, and only while still the AI's driver.
+        if (!move || chessGame.chess.turn() !== side || chessGame.getFen() !== fenBefore || chessAIDriver() !== localUid()) return;
         if (!chessGame.makeMove({ from: move.from, to: move.to, promotion: move.promotion || 'q' })) return;
         const boardState = stampMove({
             ...(state.lastSpaceState || {}),
@@ -1877,7 +1925,7 @@
             lastActionTime: Date.now()
         }, side);
         boardState.lastMove.uid = 'ai'; // not the driver's own move, so their turn cooldown doesn't apply
-        saveState(boardState);
+        saveState(boardState, 'aimove');
         syncBoard();
         clearSelection();
         updateModernUI();
@@ -1985,6 +2033,8 @@
     let lastMoveSquares = [];
     function noteLastMove(prev, next) {
         if (!prev.fen || !next.fen) return;
+        // An explicit reset (or a game back at the start) has no move to show.
+        if (next.fen === 'reset' || next.fen === STARTING_FEN) { lastMoveSquares = []; clearSelection(); return; }
         const a = fenSquares(prev.fen), b = fenSquares(next.fen);
         if (a === b) return;
         const id = i => 'abcdefgh'[i % 8] + (8 - Math.floor(i / 8));
@@ -2031,21 +2081,8 @@
                 if (val) {
                     try {
                         const gameState = JSON.parse(val);
-                        state.gameState = gameState;
-                        state.lastSpaceState = gameState;
-                        confirmWrite(gameState);
-                        loadLastMove(gameState);
                         console.log("Syncing game state from space:", gameState);
-                        if (gameState.fen === 'reset') {
-                            chessGame.reset();
-                            syncBoard();
-                            clearSelection();
-                        } else if (gameState.fen) {
-                            chessGame.loadFen(gameState.fen);
-                            syncBoard();
-                        }
-                        updateModernUI();
-                        checkChessAI();
+                        applySpaceState(gameState);
                     } catch (err) {
                         console.error("Error parsing game state:", err);
                     }
@@ -2094,6 +2131,7 @@
                 const gameState = JSON.parse(initialVal);
                 state.gameState = gameState;
                 state.lastSpaceState = gameState;
+                noteAction(gameState.lastActionTime);
                 loadLastMove(gameState);
                 console.log("Loaded initial game state:", gameState);
                 if (gameState.fen === 'reset') {
