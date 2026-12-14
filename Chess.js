@@ -281,7 +281,7 @@
             try {
                 const result = this.chess.move(move);
                 if (result) {
-                    // this.checkGameOver(); // Optional for demo
+                    this.lastMoveMade = result;
                     return true;
                 }
             } catch (e) { console.warn("Invalid move:", move); }
@@ -427,7 +427,7 @@
             syncBoard();
             clearSelection();
         } else if (gameState.fen) {
-            chessGame.loadFen(gameState.fen);
+            loadSavedGame(gameState);
             syncBoard();
         }
         updateModernUI();
@@ -1025,6 +1025,8 @@
             ...currentData,
             fen: 'reset',
             lastMove: null,
+            moveSquares: null,
+            pgn: null,
             lastActionTime: Date.now()
         };
         saveState(boardState, 'reset');
@@ -1428,8 +1430,8 @@
             const newColor = hexToVector4(hexColor);
             // If board is hidden, adjust tile alpha.
             if (config.hideBoard && go.name.startsWith("Tile_")) {
-                if (hexColor === COLORS.selected || hexColor === COLORS.valid) {
-                    newColor.w = 0.5; // Make selection/valid moves semi-transparent
+                if (hexColor === COLORS.selected || hexColor === COLORS.valid || hexColor === COLORS.highlight) {
+                    newColor.w = 0.5; // Make selection, valid moves and the last move semi-transparent
                 } else {
                     newColor.w = 0; // Keep normal tiles fully transparent
                 }
@@ -1581,6 +1583,40 @@
     }
 
     // The piece placement part of a FEN as 64 characters, '.' for empty squares.
+    // The squares a move changes: from and to, the rook's two squares when castling, and the taken
+    // pawn's square for en passant. Saved with each move (moveSquares), so the last-move tint comes
+    // from the saved game rather than from guessing at the difference between two boards.
+    function moveSquaresOf(m) {
+        if (!m) return [];
+        const out = [m.from, m.to];
+        const rank = m.from[1];
+        if (m.flags.includes('k')) out.push('h' + rank, 'f' + rank);
+        if (m.flags.includes('q')) out.push('a' + rank, 'd' + rank);
+        if (m.flags.includes('e')) out.push(m.to[0] + m.from[1]);
+        return out;
+    }
+    // Writes with a move carry its squares and the game so far (PGN), so another client, or this one
+    // after a reload, has the history that threefold repetition needs.
+    function withMove(boardState) {
+        boardState.moveSquares = moveSquaresOf(chessGame.lastMoveMade);
+        try { boardState.pgn = chessGame.chess.pgn(); } catch (e) { boardState.pgn = null; }
+        return boardState;
+    }
+    // Loads a saved game into chessGame: from its PGN when it has one that leads to its position,
+    // else from its FEN.
+    function loadSavedGame(gameState) {
+        if (gameState.fen === 'reset') { chessGame.reset(); return; }
+        if (!gameState.fen) return;
+        const c = chessGame.chess;
+        if (gameState.pgn) {
+            try {
+                if (typeof c.loadPgn === 'function') c.loadPgn(gameState.pgn); else c.load_pgn(gameState.pgn);
+                if (fenSquares(c.fen()) === fenSquares(gameState.fen) && c.turn() === gameState.fen.split(' ')[1]) return;
+            } catch (e) { console.warn("Chess: saved PGN didn't load, using the FEN", e); }
+        }
+        chessGame.loadFen(gameState.fen);
+    }
+
     function fenSquares(fen) {
         return fen.split(' ')[0].replace(/\d/g, d => '.'.repeat(+d)).replace(/\//g, '');
     }
@@ -1919,11 +1955,11 @@
         // Only play it on the position it was found for, and only while still the AI's driver.
         if (!move || chessGame.chess.turn() !== side || chessGame.getFen() !== fenBefore || chessAIDriver() !== localUid()) return;
         if (!chessGame.makeMove({ from: move.from, to: move.to, promotion: move.promotion || 'q' })) return;
-        const boardState = stampMove({
+        const boardState = withMove(stampMove({
             ...(state.lastSpaceState || {}),
             fen: chessGame.getFen(),
             lastActionTime: Date.now()
-        }, side);
+        }, side));
         boardState.lastMove.uid = 'ai'; // not the driver's own move, so their turn cooldown doesn't apply
         saveState(boardState, 'aimove');
         syncBoard();
@@ -1940,7 +1976,7 @@
         const black = state.gameState?.blackPlayer;
         const seatToMove = side === 'w' ? white : black;
         if (seatToMove && seatToMove.ai) {
-            showTurnNotice("The AI is thinking...");
+            if (!chessCheck('game_over', 'isGameOver')) showTurnNotice("The AI is thinking...");
             return;
         }
 
@@ -1991,11 +2027,11 @@
         if (game.makeMove(move)) {
             const fen = game.getFen();
             const currentData = state.lastSpaceState || {};
-            const boardState = stampMove({
+            const boardState = withMove(stampMove({
                 ...currentData,
                 fen: fen,
                 lastActionTime: Date.now()
-            }, side);
+            }, side));
             saveState(boardState);
 
             console.log("Optimistically syncing local board after move.");
@@ -2035,20 +2071,25 @@
         if (!prev.fen || !next.fen) return;
         // An explicit reset (or a game back at the start) has no move to show.
         if (next.fen === 'reset' || next.fen === STARTING_FEN) { lastMoveSquares = []; clearSelection(); return; }
-        const a = fenSquares(prev.fen), b = fenSquares(next.fen);
-        if (a === b) return;
-        const id = i => 'abcdefgh'[i % 8] + (8 - Math.floor(i / 8));
-        const isWhite = ch => ch !== '.' && ch === ch.toUpperCase();
-        const to = [], from = [];
-        for (let i = 0; i < 64; i++) {
-            if (a[i] === b[i]) continue;
-            if (b[i] !== '.') to.push(i);
-            else from.push(i);
+        if (fenSquares(prev.fen) === fenSquares(next.fen)) return;
+        const saved = state.gameState;
+        if (saved && Array.isArray(saved.moveSquares) && saved.moveSquares.length && saved.fen && fenSquares(saved.fen) === fenSquares(next.fen)) {
+            lastMoveSquares = saved.moveSquares.slice();
+        } else {
+            // An older save without the squares: show them only if one legal move leads from the old
+            // position to the new one.
+            lastMoveSquares = [];
+            try {
+                const t = new Chess(prev.fen);
+                const want = fenSquares(next.fen);
+                for (const m of t.moves({ verbose: true })) {
+                    t.move(m);
+                    const hit = fenSquares(t.fen()) === want;
+                    t.undo();
+                    if (hit) { lastMoveSquares = moveSquaresOf(m); break; }
+                }
+            } catch (e) { lastMoveSquares = []; }
         }
-        // A reset or a jump of several moves: no single move to show.
-        if (to.length === 0 || to.length > 2) { lastMoveSquares = []; clearSelection(); return; }
-        const mover = isWhite(b[to[0]]);
-        lastMoveSquares = [...from.filter(i => isWhite(a[i]) === mover), ...to].map(id);
         clearSelection();
     }
 
@@ -2134,11 +2175,7 @@
                 noteAction(gameState.lastActionTime);
                 loadLastMove(gameState);
                 console.log("Loaded initial game state:", gameState);
-                if (gameState.fen === 'reset') {
-                    chessGame.reset();
-                } else if (gameState.fen) {
-                    chessGame.loadFen(gameState.fen);
-                }
+                loadSavedGame(gameState);
             } catch (err) {
                 console.error("Error parsing initial game state:", err);
             }
