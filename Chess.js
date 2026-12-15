@@ -441,7 +441,14 @@
         const s = BS.BanterScene.GetInstance().spaceState;
         const key = 'chess_game_' + config.instance;
         const val = (s.public && s.public[key]) || (s.protected && s.protected[key]);
-        if (!val) return;
+        if (!val) {
+            // Nothing saved yet (the first move was the one lost): back to the starting position.
+            chessGame.reset();
+            syncBoard();
+            clearSelection();
+            updateModernUI();
+            return;
+        }
         try { applySpaceState(JSON.parse(val)); } catch (e) { console.error("Chess: reload failed", e); }
     }
 
