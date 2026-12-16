@@ -442,7 +442,13 @@
         const key = 'chess_game_' + config.instance;
         const val = (s.public && s.public[key]) || (s.protected && s.protected[key]);
         if (!val) {
-            // Nothing saved yet (the first move was the one lost): back to the starting position.
+            // Nothing saved yet (the first move was the one lost): back to the starting position, with
+            // nothing of the lost write kept (its move, its seats, its writeId), so the next write, such as
+            // a seat change, is built on the start and doesn't bring the lost move back.
+            const start = { fen: 'reset', whitePlayer: null, blackPlayer: null, lastMove: null, moveSquares: null, pgn: null };
+            state.gameState = start;
+            state.lastSpaceState = start;
+            loadLastMove(start);
             chessGame.reset();
             syncBoard();
             clearSelection();
