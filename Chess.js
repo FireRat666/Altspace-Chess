@@ -361,12 +361,19 @@
     // Each timestamp keeps the time it was first seen, so going back to a saved state (after a lost
     // write) doesn't restart its idle timer.
     const actionSeen = new Map(); // ts -> when this device first saw it
-    function noteAction(ts) {
-        if (!ts || actionSeen.has(ts)) return;
-        actionSeen.set(ts, Date.now());
-        if (actionSeen.size > 20) actionSeen.delete(actionSeen.keys().next().value);
+    // The action last accepted from the space is kept apart from that bounded list, so our own writes
+    // can't push it out: going back to it after a lost write keeps its idle time.
+    let acceptedAction = { ts: null, at: 0 };
+    function noteAction(ts, accepted = false) {
+        if (!ts) return;
+        if (!actionSeen.has(ts)) {
+            actionSeen.set(ts, acceptedAction.ts === ts ? acceptedAction.at : Date.now());
+            if (actionSeen.size > 20) actionSeen.delete(actionSeen.keys().next().value);
+        }
+        if (accepted && acceptedAction.ts !== ts) acceptedAction = { ts, at: actionSeen.get(ts) };
     }
     function actionAge(ts) {
+        if (ts && ts === acceptedAction.ts) return Date.now() - acceptedAction.at;
         return actionSeen.has(ts) ? Date.now() - actionSeen.get(ts) : 0;
     }
 
@@ -423,7 +430,7 @@
     function applySpaceState(gameState) {
         state.gameState = gameState;
         state.lastSpaceState = gameState;
-        noteAction(gameState.lastActionTime);
+        noteAction(gameState.lastActionTime, true);
         confirmWrite(gameState);
         loadLastMove(gameState);
         if (gameState.fen === 'reset') {
@@ -1793,12 +1800,19 @@
         let deadline = Infinity, timedOut = false, nodes = 0;
         const tick = () => { if ((++nodes & 127) === 0 && Date.now() > deadline) timedOut = true; return timedOut; };
         // Only captures, until things are quiet. `score` is for the side to move.
+        // In check there is no standing pat: every legal evasion is searched, quiet ones too (none: mated).
         const quiesce = (chess, score, alpha, beta, depth) => {
             if (tick()) return 0;
-            if (score >= beta) return score;
-            if (score > alpha) alpha = score;
-            if (depth <= 0) return score;
-            const caps = order(chess.moves({ verbose: true }).filter(m => m.captured || m.promotion));
+            const inCheck = call(chess, 'in_check', 'isCheck');
+            if (!inCheck) {
+                if (score >= beta) return score;
+                if (score > alpha) alpha = score;
+                if (depth <= 0) return score;
+            }
+            const all = chess.moves({ verbose: true });
+            if (inCheck && !all.length) return -MATE;
+            if (inCheck && depth <= 0) return score; // depth limit: no further search
+            const caps = order(inCheck ? all : all.filter(m => m.captured || m.promotion));
             for (const m of caps) {
                 const g = gain(m);
                 chess.move(m);
@@ -1996,7 +2010,12 @@
         const black = state.gameState?.blackPlayer;
         const seatToMove = side === 'w' ? white : black;
         // A drawn game (repetition, fifty moves, insufficient material) still has legal moves: stop here.
-        if (chessCheck('game_over', 'isGameOver')) { showTurnNotice("The game is over. Press Reset for a new one"); return; }
+        if (chessCheck('game_over', 'isGameOver')) {
+            // With hideUI there is no Reset button: a click on the board after the game ends starts a new one.
+            if (config.hideUI) { handleResetClick(); return; }
+            showTurnNotice("The game is over. Press Reset for a new one");
+            return;
+        }
         if (seatToMove && seatToMove.ai) {
             if (!chessCheck('game_over', 'isGameOver')) showTurnNotice("The AI is thinking...");
             return;
@@ -2194,7 +2213,7 @@
                 const gameState = JSON.parse(initialVal);
                 state.gameState = gameState;
                 state.lastSpaceState = gameState;
-                noteAction(gameState.lastActionTime);
+                noteAction(gameState.lastActionTime, true);
                 loadLastMove(gameState);
                 console.log("Loaded initial game state:", gameState);
                 loadSavedGame(gameState);
