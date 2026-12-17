@@ -270,8 +270,7 @@
         reset() { this.chess.reset(); }
         loadFen(fen) {
             try {
-                this.chess.load(fen);
-                return true;
+                return this.chess.load(fen) !== false; // older chess.js returns false instead of throwing
             } catch (e) {
                 console.error("Failed to load FEN:", fen, e);
                 return false;
@@ -437,31 +436,36 @@
             chessGame.reset();
             syncBoard();
             clearSelection();
+        } else if (gameState.fen && !loadSavedGame(gameState)) {
+            // The saved position won't load: go back to the last one that did, or the start.
+            console.warn("Chess: saved position didn't load", gameState);
+            if (lastGoodState && lastGoodState !== gameState) return applySpaceState(lastGoodState);
+            return resetToStart();
         } else if (gameState.fen) {
-            loadSavedGame(gameState);
             syncBoard();
         }
+        lastGoodState = gameState;
         updateModernUI();
         checkChessAI();
+    }
+    let lastGoodState = null; // the last saved state that loaded here (see applySpaceState)
+    // Back to the starting position, with nothing of a lost or unloadable write kept (its move, its seats,
+    // its writeId), so the next write, such as a seat change, is built on the start.
+    function resetToStart() {
+        const start = { fen: 'reset', whitePlayer: null, blackPlayer: null, lastMove: null, moveSquares: null, pgn: null };
+        state.gameState = start;
+        state.lastSpaceState = start;
+        loadLastMove(start);
+        chessGame.reset();
+        syncBoard();
+        clearSelection();
+        updateModernUI();
     }
     function reloadFromSpace() {
         const s = BS.BanterScene.GetInstance().spaceState;
         const key = 'chess_game_' + config.instance;
         const val = (s.public && s.public[key]) || (s.protected && s.protected[key]);
-        if (!val) {
-            // Nothing saved yet (the first move was the one lost): back to the starting position, with
-            // nothing of the lost write kept (its move, its seats, its writeId), so the next write, such as
-            // a seat change, is built on the start and doesn't bring the lost move back.
-            const start = { fen: 'reset', whitePlayer: null, blackPlayer: null, lastMove: null, moveSquares: null, pgn: null };
-            state.gameState = start;
-            state.lastSpaceState = start;
-            loadLastMove(start);
-            chessGame.reset();
-            syncBoard();
-            clearSelection();
-            updateModernUI();
-            return;
-        }
+        if (!val) return resetToStart(); // nothing saved yet (the first move was the one lost)
         try { applySpaceState(JSON.parse(val)); } catch (e) { console.error("Chess: reload failed", e); }
     }
 
@@ -1628,9 +1632,10 @@
     }
     // Loads a saved game into chessGame: from its PGN when it has one that leads to its position,
     // else from its FEN.
+    // Returns false if the saved position couldn't be loaded (the game is left as it was).
     function loadSavedGame(gameState) {
-        if (gameState.fen === 'reset') { chessGame.reset(); return; }
-        if (!gameState.fen) return;
+        if (gameState.fen === 'reset') { chessGame.reset(); return true; }
+        if (!gameState.fen) return false;
         if (gameState.pgn) {
             // Tried on a spare engine first: the game only changes once the PGN is known to lead to the
             // saved position (the whole FEN: castling, en passant and move counters too).
@@ -1638,10 +1643,10 @@
             try {
                 const t = new Chess();
                 replay(t);
-                if (t.fen() === gameState.fen) { replay(chessGame.chess); return; }
+                if (t.fen() === gameState.fen) { replay(chessGame.chess); return true; }
             } catch (e) { console.warn("Chess: saved PGN didn't load, using the FEN", e); }
         }
-        chessGame.loadFen(gameState.fen); // keeps the current game if the FEN is invalid
+        return chessGame.loadFen(gameState.fen); // keeps the current game if the FEN is invalid
     }
 
     function fenSquares(fen) {
@@ -1804,14 +1809,13 @@
         const quiesce = (chess, score, alpha, beta, depth) => {
             if (tick()) return 0;
             const inCheck = call(chess, 'in_check', 'isCheck');
+            const all = chess.moves({ verbose: true });
+            if (!all.length) return inCheck ? -MATE : 0; // mated, or stalemate (a draw), before standing pat
             if (!inCheck) {
                 if (score >= beta) return score;
                 if (score > alpha) alpha = score;
                 if (depth <= 0) return score;
-            }
-            const all = chess.moves({ verbose: true });
-            if (inCheck && !all.length) return -MATE;
-            if (inCheck && depth <= 0) return score; // depth limit: no further search
+            } else if (depth <= 0) return score; // depth limit: no further search
             const caps = order(inCheck ? all : all.filter(m => m.captured || m.promotion));
             for (const m of caps) {
                 const g = gain(m);
