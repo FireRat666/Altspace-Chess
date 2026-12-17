@@ -427,9 +427,14 @@
     }
     // Applies the game state saved in the space, as the space-state listener does.
     function applySpaceState(gameState) {
+        // A record with no position can't be played: go back to the last one that loaded, or the start.
+        if (!gameState || typeof gameState !== 'object' || !gameState.fen) {
+            console.warn("Chess: saved state has no position", gameState);
+            return fallBack(gameState);
+        }
         state.gameState = gameState;
         state.lastSpaceState = gameState;
-        noteAction(gameState.lastActionTime, true);
+        noteAction(gameState.lastActionTime); // accepted (its idle time kept) only once it has loaded, below
         confirmWrite(gameState);
         loadLastMove(gameState);
         if (gameState.fen === 'reset') {
@@ -439,16 +444,20 @@
         } else if (gameState.fen && !loadSavedGame(gameState)) {
             // The saved position won't load: go back to the last one that did, or the start.
             console.warn("Chess: saved position didn't load", gameState);
-            if (lastGoodState && lastGoodState !== gameState) return applySpaceState(lastGoodState);
-            return resetToStart();
-        } else if (gameState.fen) {
+            return fallBack(gameState);
+        } else {
             syncBoard();
         }
+        noteAction(gameState.lastActionTime, true);
         lastGoodState = gameState;
         updateModernUI();
         checkChessAI();
     }
     let lastGoodState = null; // the last saved state that loaded here (see applySpaceState)
+    function fallBack(bad) {
+        if (lastGoodState && lastGoodState !== bad) return applySpaceState(lastGoodState);
+        return resetToStart();
+    }
     // Back to the starting position, with nothing of a lost or unloadable write kept (its move, its seats,
     // its writeId), so the next write, such as a seat change, is built on the start.
     function resetToStart() {
@@ -466,7 +475,9 @@
         const key = 'chess_game_' + config.instance;
         const val = (s.public && s.public[key]) || (s.protected && s.protected[key]);
         if (!val) return resetToStart(); // nothing saved yet (the first move was the one lost)
-        try { applySpaceState(JSON.parse(val)); } catch (e) { console.error("Chess: reload failed", e); }
+        let saved;
+        try { saved = JSON.parse(val); } catch (e) { console.error("Chess: saved state unreadable", e); return fallBack(null); }
+        applySpaceState(saved);
     }
 
     const SOUND_FILES = { move: 3, capture: 2, castle: 1, check: 1, promote: 1, win: 1, draw: 1, reset: 1 };
@@ -2217,10 +2228,15 @@
                 const gameState = JSON.parse(initialVal);
                 state.gameState = gameState;
                 state.lastSpaceState = gameState;
-                noteAction(gameState.lastActionTime, true);
                 loadLastMove(gameState);
                 console.log("Loaded initial game state:", gameState);
-                loadSavedGame(gameState);
+                if (gameState && gameState.fen && (gameState.fen === 'reset' || loadSavedGame(gameState))) {
+                    noteAction(gameState.lastActionTime, true);
+                    lastGoodState = gameState;
+                } else {
+                    console.warn("Chess: saved game didn't load; starting from the start", gameState);
+                    resetToStart();
+                }
             } catch (err) {
                 console.error("Error parsing initial game state:", err);
             }
