@@ -261,6 +261,26 @@
         await Promise.all(deps);
     };
 
+    // A saved FEN's en passant square is kept only if it can be real: empty, on the right rank, with the pawn
+    // that just moved two squares in front of it. Otherwise it is cleared, so no capture is allowed from it.
+    function sanitizeEp(fen) {
+        const parts = typeof fen === 'string' ? fen.trim().split(/\s+/) : [];
+        if (parts.length < 4 || parts[3] === '-') return fen;
+        const rows = parts[0].split('/').map(r => r.replace(/\d/g, d => '.'.repeat(+d)));
+        const at = (file, rank) => (rows[8 - rank] || '')[file] || '';
+        const m = /^([a-h])([36])$/.exec(parts[3]);
+        let ok = false;
+        if (m && rows.length === 8) {
+            const file = m[1].charCodeAt(0) - 97, rank = +m[2];
+            const white = parts[1] === 'w';
+            ok = rank === (white ? 6 : 3) && at(file, rank) === '.' && at(file, white ? 5 : 4) === (white ? 'p' : 'P') &&
+                at(file, white ? 7 : 2) === '.';
+        }
+        if (ok) return fen;
+        parts[3] = '-';
+        return parts.join(' ');
+    }
+
     // --- Game Logic (ChessGame) ---
     class ChessGame {
         constructor() {
@@ -270,7 +290,7 @@
         reset() { this.chess.reset(); }
         loadFen(fen) {
             try {
-                return this.chess.load(fen) !== false; // older chess.js returns false instead of throwing
+                return this.chess.load(sanitizeEp(fen)) !== false; // older chess.js returns false instead of throwing
             } catch (e) {
                 console.error("Failed to load FEN:", fen, e);
                 return false;
@@ -363,7 +383,13 @@
     // The action last accepted from the space is kept apart from that bounded list, so our own writes
     // can't push it out: going back to it after a lost write keeps its idle time.
     let acceptedAction = { ts: null, at: 0 };
-    function noteAction(ts, accepted = false) {
+    // Keyed by the write (writeId); a state saved without one by when and what it saved.
+    function actionKey(gs) {
+        if (!gs || !gs.lastActionTime) return null;
+        return gs.writeId ? `w:${gs.writeId}` : `t:${gs.lastActionTime}|${gs.fen || ''}`;
+    }
+    function noteAction(gs, accepted = false) {
+        const ts = actionKey(gs);
         if (!ts) return;
         if (!actionSeen.has(ts)) {
             actionSeen.set(ts, acceptedAction.ts === ts ? acceptedAction.at : Date.now());
@@ -371,7 +397,8 @@
         }
         if (accepted && acceptedAction.ts !== ts) acceptedAction = { ts, at: actionSeen.get(ts) };
     }
-    function actionAge(ts) {
+    function actionAge(gs) {
+        const ts = actionKey(gs);
         if (ts && ts === acceptedAction.ts) return Date.now() - acceptedAction.at;
         return actionSeen.has(ts) ? Date.now() - actionSeen.get(ts) : 0;
     }
@@ -379,9 +406,8 @@
     function isSeatIdle(player, side) {
         if (!player || player.ai || !config.lockTimeout || config.lockTimeout <= 0) return false;
         if (!chessGame || chessGame.chess.turn() !== side) return false;
-        const lastAction = state.gameState?.lastActionTime;
-        if (!lastAction) return false;
-        return actionAge(lastAction) > (config.lockTimeout * 1000);
+        if (!state.gameState?.lastActionTime) return false;
+        return actionAge(state.gameState) > (config.lockTimeout * 1000);
     }
 
     // Every write is marked, so we can tell if it never came back from the space: two people writing
@@ -415,11 +441,15 @@
             const k = sentWrites.indexOf(entry);
             if (k < 0) return;
             sentWrites.splice(k, 1);
-            showTurnNotice(LOST[kind] || LOST.move);
+            const kinds = [...new Set([kind, ...(entry.carried || [])])];
+            // A newer write of ours built on this one still carries it: that one decides (reported with it if lost).
+            const heir = sentWrites.find(w => w.covers.includes(entry.id));
+            if (heir) { heir.carried = [...new Set([...(heir.carried || []), ...kinds])]; return; }
+            showTurnNotice(kinds.map(x => LOST[x] || LOST.move).join(' / '));
             if (!sentWrites.length) reloadFromSpace(); // the board was already changed here: show the saved game again
         }, 5000);
         sentWrites.push(entry);
-        noteAction(boardState.lastActionTime);
+        noteAction(boardState);
         state.lastSpaceState = boardState;
         state.gameState = boardState;
         const stateKey = 'chess_game_' + config.instance;
@@ -434,7 +464,7 @@
         }
         state.gameState = gameState;
         state.lastSpaceState = gameState;
-        noteAction(gameState.lastActionTime); // accepted (its idle time kept) only once it has loaded, below
+        noteAction(gameState); // accepted (its idle time kept) only once it has loaded, below
         confirmWrite(gameState);
         loadLastMove(gameState);
         if (gameState.fen === 'reset') {
@@ -448,7 +478,7 @@
         } else {
             syncBoard();
         }
-        noteAction(gameState.lastActionTime, true);
+        noteAction(gameState, true);
         lastGoodState = gameState;
         updateModernUI();
         checkChessAI();
@@ -1654,7 +1684,7 @@
             try {
                 const t = new Chess();
                 replay(t);
-                if (t.fen() === gameState.fen) { replay(chessGame.chess); return true; }
+                if (t.fen() === gameState.fen) { chessGame.chess = t; return true; } // already restored: use it
             } catch (e) { console.warn("Chess: saved PGN didn't load, using the FEN", e); }
         }
         return chessGame.loadFen(gameState.fen); // keeps the current game if the FEN is invalid
@@ -2231,7 +2261,7 @@
                 loadLastMove(gameState);
                 console.log("Loaded initial game state:", gameState);
                 if (gameState && gameState.fen && (gameState.fen === 'reset' || loadSavedGame(gameState))) {
-                    noteAction(gameState.lastActionTime, true);
+                    noteAction(gameState, true);
                     lastGoodState = gameState;
                 } else {
                     console.warn("Chess: saved game didn't load; starting from the start", gameState);
