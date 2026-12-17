@@ -261,6 +261,62 @@
         await Promise.all(deps);
     };
 
+    // --- Shared internet time ---
+    // Players' clocks can be minutes apart, so times saved in the game (a turn's start, a deadline) can't be
+    // compared with this device's clock directly. When the game loads it asks the internet for the time
+    // (firer.at first, then public time servers) and works out how far this device's clock is off:
+    // netNow() is the corrected time. If no source answers, netNow() is this device's own clock and
+    // NET_TIME.synced stays false; times saved by a player without the internet time aren't trusted either
+    // (the game then times things from when this device first saw them, as before). One check is shared by
+    // every FireRat game on the page.
+    const NET_TIME = (() => {
+        const w = typeof window !== 'undefined' ? window : {};
+        if (w.__firerNetTime) return w.__firerNetTime;
+        const clock = { offset: 0, synced: false, source: 'device' };
+        w.__firerNetTime = clock;
+        // Asks one source; returns how far this device's clock is behind it (ms), timed from the middle of
+        // the request.
+        const ask = async (url, read) => {
+            const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+            const timer = ctrl ? setTimeout(() => ctrl.abort(), 4000) : null;
+            try {
+                const t0 = Date.now();
+                const res = await fetch(url, { cache: 'no-store', signal: ctrl ? ctrl.signal : undefined });
+                const t1 = Date.now();
+                if (!res.ok) throw new Error(`HTTP ${res.status}`);
+                const server = await read(res);
+                if (!Number.isFinite(server)) throw new Error('no time in the answer');
+                return server - (t0 + t1) / 2;
+            } finally { if (timer) clearTimeout(timer); }
+        };
+        const SOURCES = [
+            // firer.at (GitHub Pages): its Date header, which a game can only read if the site lets other sites
+            // see it (Access-Control-Expose-Headers: Date). It doesn't yet, so this is skipped quickly for now.
+            ['firer.at', 'https://firer.at/', async r => { const d = r.headers.get('date'); return d ? Date.parse(d) + 500 : NaN; }], // whole seconds: +0.5 s on average
+            // Public time servers that any website may ask.
+            ['timeapi.io', 'https://timeapi.io/api/time/current/zone?timeZone=UTC', async r => { const j = await r.json(); return Date.parse(String(j.dateTime).slice(0, 23) + 'Z'); }],
+            ['timeapi.io (again)', 'https://timeapi.io/api/time/current/zone?timeZone=UTC', async r => { const j = await r.json(); return Date.parse(String(j.dateTime).slice(0, 23) + 'Z'); }],
+            ['worldtimeapi.org', 'https://worldtimeapi.org/api/timezone/Etc/UTC', async r => { const j = await r.json(); return Date.parse(j.utc_datetime); }]
+        ];
+        clock.ready = (async () => {
+            if (typeof fetch !== 'function') return;
+            for (const [name, url, read] of SOURCES) {
+                try {
+                    const offset = await ask(url, read);
+                    if (Math.abs(offset) > 30 * 24 * 3600 * 1000) throw new Error('implausible time');
+                    clock.offset = offset;
+                    clock.synced = true;
+                    clock.source = name;
+                    console.log(`Internet time from ${name}: this device's clock is ${Math.round(-offset)} ms off`);
+                    return;
+                } catch (e) { console.warn(`Internet time from ${name} failed:`, e && e.message ? e.message : e); }
+            }
+            console.warn("No internet time: using this device's clock");
+        })();
+        return clock;
+    })();
+    const netNow = () => Date.now() + NET_TIME.offset;
+
     // A saved FEN's en passant square is kept only if it can be real: empty, on the right rank, with the pawn
     // that just moved two squares in front of it. Otherwise it is cleared, so no capture is allowed from it.
     function sanitizeEp(fen) {
@@ -398,6 +454,8 @@
         if (accepted && acceptedAction.ts !== ts) acceptedAction = { ts, at: actionSeen.get(ts) };
     }
     function actionAge(gs) {
+        // Internet time, when both this device and the state's writer had it (see NET_TIME).
+        if (NET_TIME.synced && gs && gs.netTime === true && gs.lastActionTime > 0) return Math.max(0, netNow() - gs.lastActionTime);
         const ts = actionKey(gs);
         if (ts && ts === acceptedAction.ts) return Date.now() - acceptedAction.at;
         return actionSeen.has(ts) ? Date.now() - actionSeen.get(ts) : 0;
@@ -436,6 +494,7 @@
         const base = builtOn ? sentWrites.find(w => w.id === builtOn) : null;
         const writeId = Math.random().toString(36).slice(2, 10);
         boardState.writeId = writeId;
+        boardState.netTime = NET_TIME.synced; // whether lastActionTime is internet time (see actionAge)
         const entry = { id: writeId, kind, covers: base ? [builtOn, ...base.covers] : [] };
         entry.timer = setTimeout(() => {
             const k = sentWrites.indexOf(entry);
@@ -1056,7 +1115,7 @@
             fen: currentData.fen || fen,
             whitePlayer: whitePlayer || null,
             blackPlayer: blackPlayer || null,
-            lastActionTime: Date.now()
+            lastActionTime: netNow()
         };
         saveState(newState, kind);
         updateModernUI();
@@ -1096,7 +1155,7 @@
             lastMove: null,
             moveSquares: null,
             pgn: null,
-            lastActionTime: Date.now()
+            lastActionTime: netNow()
         };
         saveState(boardState, 'reset');
 
@@ -2037,7 +2096,7 @@
         const boardState = withMove(stampMove({
             ...(state.lastSpaceState || {}),
             fen: chessGame.getFen(),
-            lastActionTime: Date.now()
+            lastActionTime: netNow()
         }, side));
         boardState.lastMove.uid = 'ai'; // not the driver's own move, so their turn cooldown doesn't apply
         saveState(boardState, 'aimove');
@@ -2116,7 +2175,7 @@
             const boardState = withMove(stampMove({
                 ...currentData,
                 fen: fen,
-                lastActionTime: Date.now()
+                lastActionTime: netNow()
             }, side));
             saveState(boardState);
 
