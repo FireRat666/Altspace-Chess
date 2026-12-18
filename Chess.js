@@ -273,13 +273,13 @@
     // answers the game falls back to the device's clock. One check is shared by every FireRat game on the page.
     const NET_TIME = (() => {
         const w = typeof window !== 'undefined' ? window : {};
-        if (w.__firerNetTime3) return w.__firerNetTime3;
+        if (w.__firerNetTime4) return w.__firerNetTime4;
         const mono = () => (typeof performance !== 'undefined' && typeof performance.now === 'function') ? performance.now() : Date.now();
         const clock = { synced: false, source: 'device', base: null, offset: 0, mono };
         const listeners = new Set();
         clock.onChange = fn => { listeners.add(fn); };
         const changed = () => { for (const fn of listeners) { try { fn(); } catch (e) { console.error(e); } } };
-        w.__firerNetTime3 = clock;
+        w.__firerNetTime4 = clock;
         clock.now = () => clock.synced && clock.base ? clock.base.net + (mono() - clock.base.mono) : Date.now();
         // Asks one source; returns the internet time at the steady-clock moment the answer arrived (half the
         // round trip after the server read its clock).
@@ -324,22 +324,28 @@
             return false;
         };
         let checking = true; // one lookup at a time, the first one included
-        let failures = 0, nextTry = 0;
-        const failed = () => { failures++; nextTry = mono() + Math.min(600000, 60000 * 2 ** (failures - 1)); };
-        clock.ready = calibrate().then(ok => { checking = false; if (!ok) failed(); changed(); return ok; });
-        setInterval(async () => {
-            if (checking) return;
-            if (clock.synced) {
-                const drift = Date.now() - (clock.base.wall + (mono() - clock.base.mono));
-                if (Math.abs(drift) < 2000) return;
-            } else if (mono() < nextTry) return;
+        let failures = 0;
+        const lookup = async () => {
             checking = true;
             const was = clock.synced;
-            try {
-                if (await calibrate()) failures = 0;
-                else { clock.synced = false; failed(); } // the old answer is dropped only now
-            } finally { checking = false; }
+            let ok = false;
+            try { ok = await calibrate(); } finally { checking = false; }
+            if (ok) failures = 0;
+            else {
+                clock.synced = false; // the old answer (if any) is dropped only now
+                // Asked again after 1, 2, 4... minutes, at most every 10, by a timer of its own.
+                failures++;
+                setTimeout(() => { if (!checking && !clock.synced) lookup(); }, Math.min(600000, 60000 * 2 ** (failures - 1)));
+            }
             if (was || clock.synced) changed();
+            return ok;
+        };
+        clock.ready = lookup().then(ok => { if (!ok) changed(); return ok; });
+        // While it has the time, every minute: has the device's clock drifted from the steady clock?
+        setInterval(() => {
+            if (checking || !clock.synced) return;
+            const drift = Date.now() - (clock.base.wall + (mono() - clock.base.mono));
+            if (Math.abs(drift) >= 2000) lookup();
         }, 60000);
         return clock;
     })();
@@ -478,7 +484,7 @@
         const ts = actionKey(gs);
         if (!ts) return;
         if (!actionSeen.has(ts)) {
-            actionSeen.set(ts, acceptedAction.ts === ts ? acceptedAction.at : Date.now());
+            actionSeen.set(ts, acceptedAction.ts === ts ? acceptedAction.at : steadyNow());
             if (actionSeen.size > 20) actionSeen.delete(actionSeen.keys().next().value);
         }
         if (accepted && acceptedAction.ts !== ts) acceptedAction = { ts, at: actionSeen.get(ts) };
@@ -487,8 +493,8 @@
         // Internet time, when lastActionTime was saved as one (netTime matches it) and this device has it too.
         if (NET_TIME.synced && gs && gs.lastActionTime > 0 && gs.netTime === gs.lastActionTime) return Math.max(0, netNow() - gs.lastActionTime);
         const ts = actionKey(gs);
-        if (ts && ts === acceptedAction.ts) return Date.now() - acceptedAction.at;
-        return actionSeen.has(ts) ? Date.now() - actionSeen.get(ts) : 0;
+        if (ts && ts === acceptedAction.ts) return steadyNow() - acceptedAction.at;
+        return actionSeen.has(ts) ? steadyNow() - actionSeen.get(ts) : 0;
     }
 
     function isSeatIdle(player, side) {
@@ -2108,10 +2114,10 @@
             return;
         }
         const tag = `${chessGame.getFen()}|${seat.ai}`;
-        if (chessAI.pending === tag && Date.now() - chessAI.at < 10000) return;
+        if (chessAI.pending === tag && steadyNow() - chessAI.at < 10000) return;
         clearTimeout(chessAI.timer);
         chessAI.pending = tag;
-        chessAI.at = Date.now();
+        chessAI.at = steadyNow();
         chessAI.timer = setTimeout(() => {
             chessAI.timer = null;
             const nowSeat = chessGame.chess.turn() === 'w' ? state.gameState?.whitePlayer : state.gameState?.blackPlayer;
