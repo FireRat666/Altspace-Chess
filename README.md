@@ -102,7 +102,7 @@ A position of `0 0 0` means automatic: the turn sign sits in its default spot ne
 
 1. Click one of your pieces. Its square turns green.
 2. Click the square to move it to.
-3. Pawns that reach the far side become queens.
+3. A pawn that reaches the far side becomes a queen. To get a rook, bishop or knight instead, press the PROMOTE button on the panel (it goes QUEEN, ROOK, BISHOP, KNIGHT) before moving the pawn. Queen is the default. With the panel hidden (`hideUI`), pawns always become queens.
 
 ## Files
 
