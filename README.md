@@ -82,7 +82,7 @@ Settings can also go in the URL, as in older setups: `https://chess.firer.at/Che
 | `scoreboardPosition` | `scoreboard-position`, `ui-position`, `panel-position` | `0 1 0` | Position of the UI panel, relative to the board centre. `0 0 0` uses the default. The panel turns to face each player. |
 | `scoreboardRotation` | `scoreboard-rotation`, `ui-rotation`, `panel-rotation` | `0 0 0` | UI panel rotation. |
 | `scoreboardScale` | `scoreboard-scale`, `ui-scale`, `panel-scale` | `1` | UI panel size: `1` is normal, `2` twice as big. It also grows with the board's `scale`. |
-| `lockTimeout` | `lock-timeout`, `seat-timeout`, `idle-timeout` | `90` | Seconds a seated player can leave their turn untouched before anyone can take their seat. A seat also frees up when its player leaves the space. `0` turns the timeout off. Unclaimed sides can be moved by anyone. |
+| `lockTimeout` | `lock-timeout`, `seat-timeout`, `idle-timeout` | `90` | Seconds a seated player can leave their turn untouched before anyone can take their seat. A seat also frees up when its player leaves the space. `0` turns the timeout off. Unclaimed sides can be moved by anyone. The timer starts again with every new saved state, including one that only changes a seat. Each game gets the time from the internet when it loads (from firer.at, timeapi.io, utctime.app or timezone.io): then everyone times it from when that state was saved, by that saved internet time. If it can't (no internet time on this device, or the state was saved by a device without it), each player times it from when their own game saw that state: someone who arrives mid-turn waits the full timeout from their arrival. |
 | `cullDistance` | `cull-distance`, `render-distance` | `20` | Metres from the board beyond which the game switches itself off for you (board, pieces and panel), and back on when you come within a metre less. Moves made meanwhile show up when you return. `0` keeps it always on. |
 | `turnCooldown` | `turn-cooldown` | `5` | Seconds after a move before the same person can move for the other side, so a double click or an eager player can't take the opponent's turn. Playing both sides alone still works after the wait. `0` turns it off. |
 | `volume` | `sound-volume` | `0.4` | Volume of the sound effects (moves, captures, wins, resets), from `0` to `1`, heard at full strength near the game. `0` turns them off. |
@@ -102,7 +102,7 @@ A position of `0 0 0` means automatic: the turn sign sits in its default spot ne
 
 1. Click one of your pieces. Its square turns green.
 2. Click the square to move it to.
-3. Pawns that reach the far side become queens.
+3. A pawn that reaches the far side becomes a queen. To get a rook, bishop or knight instead, press the PROMOTE button on the panel (it goes QUEEN, ROOK, BISHOP, KNIGHT) before moving the pawn. Queen is the default. With the panel hidden (`hideUI`), pawns always become queens.
 
 ## Files
 

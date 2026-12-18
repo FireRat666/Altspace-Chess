@@ -221,27 +221,17 @@
         });
     };
 
-    // New function to load chess.js as an ES Module and expose its Chess export globally
-    const loadChessModule = () => {
-        return new Promise((resolve, reject) => {
-            const s = document.createElement('script');
-            s.src = 'https://cdnjs.cloudflare.com/ajax/libs/chess.js/0.13.4/chess.min.js';
-            s.type = 'module'; // Crucial: load as an ES Module
-            s.onload = async () => {
-                try {
-                    // Dynamic import the module to access its named exports
-                    const module = await import(s.src);
-                    // Assign the Chess constructor from the module's exports to the global window object
-                    window.Chess = module.Chess;
-                    resolve();
-                } catch (e) {
-                    console.error("Error dynamically importing chess.js module:", e);
-                    reject(e);
-                }
-            };
-            s.onerror = reject;
-            document.head.appendChild(s);
-        });
+    // Loads chess.js (1.4.0, kept in this repo at js/chess.js next to Chess.js) as an ES module
+    // and exposes its Chess export globally.
+    const loadChessModule = async () => {
+        const src = new URL('js/chess.js', scriptSrc || window.location.href).href;
+        try {
+            window.Chess = (await import(src)).Chess;
+        } catch (e) {
+            // e.g. the host doesn't send CORS headers for module scripts: fall back to the CDN copy.
+            console.warn("Couldn't import the local chess.js, using the CDN copy:", e);
+            window.Chess = (await import('https://cdn.jsdelivr.net/npm/chess.js@1.4.0/+esm')).Chess;
+        }
     };
 
     // FireRat's shared (i) info button (credits, setup guide, donate). Optional: if it doesn't
@@ -271,6 +261,118 @@
         await Promise.all(deps);
     };
 
+    // --- Shared internet time ---
+    // Players' clocks can be minutes apart, so times saved in the game (a turn's start, a deadline) can't be
+    // compared with this device's clock directly. When the game loads it asks the internet for the time
+    // (firer.at first, then public time servers) and netNow() is that time, kept running on a steady clock
+    // (performance.now, which changing the device's clock doesn't move). If no source answers, netNow() is
+    // this device's own clock and NET_TIME.synced stays false. A time saved in the game counts as internet
+    // time only if it was saved with a matching internet-time copy beside it; anything else is timed from when this device first saw
+    // it, as before. Every minute the steady clock is checked against the device's clock: if they have
+    // drifted apart (the clock was changed, or the device slept), the time is asked for again, and until it
+    // answers the game falls back to the device's clock. One check is shared by every FireRat game on the page.
+    const NET_TIME = (() => {
+        const w = typeof window !== 'undefined' ? window : {};
+        if (w.__firerNetTime4) return w.__firerNetTime4;
+        const mono = () => (typeof performance !== 'undefined' && typeof performance.now === 'function') ? performance.now() : Date.now();
+        const clock = { synced: false, source: 'device', base: null, offset: 0, mono };
+        const listeners = new Set();
+        clock.onChange = fn => { listeners.add(fn); };
+        const changed = () => { for (const fn of listeners) { try { fn(); } catch (e) { console.error(e); } } };
+        w.__firerNetTime4 = clock;
+        clock.now = () => clock.synced && clock.base ? clock.base.net + (mono() - clock.base.mono) : Date.now();
+        // Asks one source; returns the internet time at the steady-clock moment the answer arrived (half the
+        // round trip after the server read its clock).
+        const ask = async (url, read) => {
+            const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+            const timer = ctrl ? setTimeout(() => ctrl.abort(), 4000) : null;
+            try {
+                const m0 = mono();
+                const res = await fetch(url, { cache: 'no-store', signal: ctrl ? ctrl.signal : undefined });
+                if (!res.ok) throw new Error(`HTTP ${res.status}`);
+                const server = await read(res);
+                const m1 = mono();
+                if (!Number.isFinite(server)) throw new Error('no time in the answer');
+                return { net: server + (m1 - m0) / 2, mono: m1, wall: Date.now() };
+            } finally { if (timer) clearTimeout(timer); }
+        };
+        const SOURCES = [
+            // firer.at (GitHub Pages): its Date header, which a game can only read if the site lets other sites
+            // see it (Access-Control-Expose-Headers: Date). It doesn't yet, so this is skipped quickly for now.
+            ['firer.at', 'https://firer.at/', async r => { const d = r.headers.get('date'); return d ? Date.parse(d) + 500 : NaN; }], // whole seconds: +0.5 s on average
+            // Public time servers that any website may ask (no key).
+            ['timeapi.io', 'https://timeapi.io/api/time/current/zone?timeZone=UTC', async r => { const j = await r.json(); return Date.parse(String(j.dateTime).slice(0, 23) + 'Z'); }],
+            ['utctime.app', 'https://utctime.app/api/now', async r => { const j = await r.json(); return Number(j.unix_ms); }],
+            ['timezone.io', 'https://worldtime.timezone.io/api/timezone/Etc/UTC', async r => { const j = await r.json(); return Date.parse(j.utc_datetime); }],
+            ['timeapi.io (again)', 'https://timeapi.io/api/time/current/zone?timeZone=UTC', async r => { const j = await r.json(); return Date.parse(String(j.dateTime).slice(0, 23) + 'Z'); }]
+        ];
+        const calibrate = async () => {
+            if (typeof fetch !== 'function') return false;
+            for (const [name, url, read] of SOURCES) {
+                try {
+                    const base = await ask(url, read);
+                    if (Math.abs(base.net - base.wall) > 30 * 24 * 3600 * 1000) throw new Error('implausible time');
+                    clock.base = base;
+                    clock.offset = base.net - base.wall;
+                    clock.synced = true;
+                    clock.source = name;
+                    console.log(`Internet time from ${name}: this device's clock is ${Math.round(-clock.offset)} ms off`);
+                    return true;
+                } catch (e) { console.warn(`Internet time from ${name} failed:`, e && e.message ? e.message : e); }
+            }
+            console.warn("No internet time: using this device's clock");
+            return false;
+        };
+        let checking = true; // one lookup at a time, the first one included
+        let failures = 0;
+        const lookup = async () => {
+            checking = true;
+            const was = clock.synced;
+            let ok = false;
+            try { ok = await calibrate(); } finally { checking = false; }
+            if (ok) failures = 0;
+            else {
+                clock.synced = false; // the old answer (if any) is dropped only now
+                // Asked again after 1, 2, 4... minutes, at most every 10, by a timer of its own.
+                failures++;
+                setTimeout(() => { if (!checking && !clock.synced) lookup(); }, Math.min(600000, 60000 * 2 ** (failures - 1)));
+            }
+            if (was || clock.synced) changed();
+            return ok;
+        };
+        clock.ready = lookup().then(ok => { if (!ok) changed(); return ok; });
+        // While it has the time, every minute: has the device's clock drifted from the steady clock?
+        setInterval(() => {
+            if (checking || !clock.synced) return;
+            const drift = Date.now() - (clock.base.wall + (mono() - clock.base.mono));
+            if (Math.abs(drift) >= 2000) lookup();
+        }, 60000);
+        return clock;
+    })();
+    // This device's steady clock (ms), for timing things locally: changing the device's clock doesn't move it.
+    const steadyNow = () => NET_TIME.mono();
+    const netNow = () => Math.round(NET_TIME.now());
+
+    // A saved FEN's en passant square is kept only if it can be real: empty, on the right rank, with the pawn
+    // that just moved two squares in front of it. Otherwise it is cleared, so no capture is allowed from it.
+    function sanitizeEp(fen) {
+        const parts = typeof fen === 'string' ? fen.trim().split(/\s+/) : [];
+        if (parts.length < 4 || parts[3] === '-') return fen;
+        const rows = parts[0].split('/').map(r => r.replace(/\d/g, d => '.'.repeat(+d)));
+        const at = (file, rank) => (rows[8 - rank] || '')[file] || '';
+        const m = /^([a-h])([36])$/.exec(parts[3]);
+        let ok = false;
+        if (m && rows.length === 8) {
+            const file = m[1].charCodeAt(0) - 97, rank = +m[2];
+            const white = parts[1] === 'w';
+            ok = rank === (white ? 6 : 3) && at(file, rank) === '.' && at(file, white ? 5 : 4) === (white ? 'p' : 'P') &&
+                at(file, white ? 7 : 2) === '.';
+        }
+        if (ok) return fen;
+        parts[3] = '-';
+        return parts.join(' ');
+    }
+
     // --- Game Logic (ChessGame) ---
     class ChessGame {
         constructor() {
@@ -280,8 +382,7 @@
         reset() { this.chess.reset(); }
         loadFen(fen) {
             try {
-                this.chess.load(fen);
-                return true;
+                return this.chess.load(sanitizeEp(fen)) !== false; // older chess.js returns false instead of throwing
             } catch (e) {
                 console.error("Failed to load FEN:", fen, e);
                 return false;
@@ -291,14 +392,15 @@
             try {
                 const result = this.chess.move(move);
                 if (result) {
-                    // this.checkGameOver(); // Optional for demo
+                    this.lastMoveMade = result;
                     return true;
                 }
             } catch (e) { console.warn("Invalid move:", move); }
             return false;
         }
         receiveMove(move) {
-            const result = this.chess.move(move);
+            let result = null;
+            try { result = this.chess.move(move); } catch (e) { console.warn("Invalid move:", move); }
             if (result && this.onMoveCallback) this.onMoveCallback(result);
         }
         getFen() { return this.chess.fen(); }
@@ -353,6 +455,7 @@
 
     function isPlayerPresent(uid) {
         if (!uid) return false;
+        if (String(uid) === 'ai') return true; // the AI player is always here
         const scene = BS.BanterScene.GetInstance();
         if (!scene) return false;
         if (scene.localUser && String(scene.localUser.uid) === String(uid)) return true;
@@ -362,19 +465,144 @@
 
     // A seat is idle when it is that side's turn and nothing has happened for lockTimeout seconds.
     // The player waiting for their opponent is never idle.
-    function isSeatIdle(player, side) {
-        if (!player || !config.lockTimeout || config.lockTimeout <= 0) return false;
-        if (!chessGame || chessGame.chess.turn() !== side) return false;
-        const lastAction = state.gameState?.lastActionTime;
-        if (!lastAction) return false;
-        return (Date.now() - lastAction) > (config.lockTimeout * 1000);
+    // lastActionTime comes from the clock of whoever wrote it, and players' clocks can be minutes apart.
+    // So its age is counted on this device's clock, from when this device first saw it.
+    // noteAction is called whenever a state enters the game (loaded, received or written here);
+    // actionAge only reads, and counts a timestamp this device hasn't noted yet as just seen.
+    // Each timestamp keeps the time it was first seen, so going back to a saved state (after a lost
+    // write) doesn't restart its idle timer.
+    const actionSeen = new Map(); // ts -> when this device first saw it
+    // The action last accepted from the space is kept apart from that bounded list, so our own writes
+    // can't push it out: going back to it after a lost write keeps its idle time.
+    let acceptedAction = { ts: null, at: 0 };
+    // Keyed by the write (writeId); a state saved without one by when and what it saved.
+    function actionKey(gs) {
+        if (!gs || !gs.lastActionTime) return null;
+        return gs.writeId ? `w:${gs.writeId}|${gs.lastActionTime}` : `t:${gs.lastActionTime}|${gs.fen || ''}`;
+    }
+    function noteAction(gs, accepted = false) {
+        const ts = actionKey(gs);
+        if (!ts) return;
+        if (!actionSeen.has(ts)) {
+            actionSeen.set(ts, acceptedAction.ts === ts ? acceptedAction.at : steadyNow());
+            if (actionSeen.size > 20) actionSeen.delete(actionSeen.keys().next().value);
+        }
+        if (accepted && acceptedAction.ts !== ts) acceptedAction = { ts, at: actionSeen.get(ts) };
+    }
+    function actionAge(gs) {
+        // Internet time, when lastActionTime was saved as one (netTime matches it) and this device has it too.
+        if (NET_TIME.synced && gs && gs.lastActionTime > 0 && gs.netTime === gs.lastActionTime) return Math.max(0, netNow() - gs.lastActionTime);
+        const ts = actionKey(gs);
+        if (ts && ts === acceptedAction.ts) return steadyNow() - acceptedAction.at;
+        return actionSeen.has(ts) ? steadyNow() - actionSeen.get(ts) : 0;
     }
 
-    function saveState(boardState) {
+    function isSeatIdle(player, side) {
+        if (!player || player.ai || !config.lockTimeout || config.lockTimeout <= 0) return false;
+        if (!chessGame || chessGame.chess.turn() !== side) return false;
+        if (!state.gameState?.lastActionTime) return false;
+        return actionAge(state.gameState) > (config.lockTimeout * 1000);
+    }
+
+    // Every write is marked, so we can tell if it never came back from the space: two people writing
+    // at the same moment both write the whole state, and only the last write stays. A write is built
+    // on state.lastSpaceState, so it carries the writeId of the state it was built on: when it comes
+    // back it settles itself and the writes of ours it was built on, but not one that was replaced
+    // by someone else's state before it was built.
+    const sentWrites = [];
+    const LOST = {
+        move: "Your move didn't go through: someone else wrote at the same moment. Make it again",
+        aimove: "The AI's move didn't go through. It will move again",
+        seats: "Your seat change didn't go through. Try again",
+        ai: "The VS AI change didn't go through. Press VS AI again",
+        reset: "The reset didn't go through. Press RESET again"
+    };
+    function confirmWrite(gameState) {
+        const hit = gameState && gameState.writeId ? sentWrites.find(w => w.id === gameState.writeId) : null;
+        if (!hit) return;
+        const settled = new Set([hit.id, ...hit.covers]);
+        for (let k = sentWrites.length - 1; k >= 0; k--) {
+            if (settled.has(sentWrites[k].id)) { clearTimeout(sentWrites[k].timer); sentWrites.splice(k, 1); }
+        }
+    }
+    function saveState(boardState, kind = 'move') {
+        const builtOn = boardState.writeId;
+        const base = builtOn ? sentWrites.find(w => w.id === builtOn) : null;
+        const writeId = Math.random().toString(36).slice(2, 10);
+        boardState.writeId = writeId;
+        boardState.netTime = NET_TIME.synced ? boardState.lastActionTime : null; // equal to lastActionTime when that is internet time (see actionAge)
+        const entry = { id: writeId, kind, covers: base ? [builtOn, ...base.covers] : [] };
+        entry.timer = setTimeout(() => {
+            const k = sentWrites.indexOf(entry);
+            if (k < 0) return;
+            sentWrites.splice(k, 1);
+            const kinds = [...new Set([kind, ...(entry.carried || [])])];
+            // A newer write of ours built on this one still carries it: that one decides (reported with it if lost).
+            const heir = sentWrites.find(w => w.covers.includes(entry.id));
+            if (heir) { heir.carried = [...new Set([...(heir.carried || []), ...kinds])]; return; }
+            showTurnNotice(kinds.map(x => LOST[x] || LOST.move).join(' / '));
+            if (!sentWrites.length) reloadFromSpace(); // the board was already changed here: show the saved game again
+        }, 5000);
+        sentWrites.push(entry);
+        noteAction(boardState);
         state.lastSpaceState = boardState;
         state.gameState = boardState;
         const stateKey = 'chess_game_' + config.instance;
         BS.BanterScene.GetInstance().SetPublicSpaceProps({ [stateKey]: JSON.stringify(boardState) });
+    }
+    // Applies the game state saved in the space, as the space-state listener does.
+    function applySpaceState(gameState) {
+        // A record with no position can't be played: go back to the last one that loaded, or the start.
+        if (!gameState || typeof gameState !== 'object' || !gameState.fen) {
+            console.warn("Chess: saved state has no position", gameState);
+            return fallBack(gameState);
+        }
+        state.gameState = gameState;
+        state.lastSpaceState = gameState;
+        noteAction(gameState); // accepted (its idle time kept) only once it has loaded, below
+        confirmWrite(gameState);
+        loadLastMove(gameState);
+        if (gameState.fen === 'reset') {
+            chessGame.reset();
+            syncBoard();
+            clearSelection();
+        } else if (gameState.fen && !loadSavedGame(gameState)) {
+            // The saved position won't load: go back to the last one that did, or the start.
+            console.warn("Chess: saved position didn't load", gameState);
+            return fallBack(gameState);
+        } else {
+            syncBoard();
+        }
+        noteAction(gameState, true);
+        lastGoodState = gameState;
+        updateModernUI();
+        checkChessAI();
+    }
+    let lastGoodState = null; // the last saved state that loaded here (see applySpaceState)
+    function fallBack(bad) {
+        if (lastGoodState && lastGoodState !== bad) return applySpaceState(lastGoodState);
+        return resetToStart();
+    }
+    // Back to the starting position, with nothing of a lost or unloadable write kept (its move, its seats,
+    // its writeId), so the next write, such as a seat change, is built on the start.
+    function resetToStart() {
+        const start = { fen: 'reset', whitePlayer: null, blackPlayer: null, lastMove: null, moveSquares: null, pgn: null };
+        state.gameState = start;
+        state.lastSpaceState = start;
+        loadLastMove(start);
+        chessGame.reset();
+        syncBoard();
+        clearSelection();
+        updateModernUI();
+    }
+    function reloadFromSpace() {
+        const s = BS.BanterScene.GetInstance().spaceState;
+        const key = 'chess_game_' + config.instance;
+        const val = (s.public && s.public[key]) || (s.protected && s.protected[key]);
+        if (!val) return resetToStart(); // nothing saved yet (the first move was the one lost)
+        let saved;
+        try { saved = JSON.parse(val); } catch (e) { console.error("Chess: saved state unreadable", e); return fallBack(null); }
+        applySpaceState(saved);
     }
 
     const SOUND_FILES = { move: 3, capture: 2, castle: 1, check: 1, promote: 1, win: 1, draw: 1, reset: 1 };
@@ -452,6 +680,11 @@
     }
 
     // --- Modern UI Panel (BanterUI) & Game Controls ---
+    // The piece a pawn promotes to: q, r, b or n. Set with the PROMOTE button.
+    let promoteTo = 'q';
+    const PROMOTE_NAMES = { q: 'QUEEN', r: 'ROOK', b: 'BISHOP', n: 'KNIGHT' };
+    const promoteText = () => `PROMOTE: ${promoteTo.toUpperCase()}`;
+
     async function buildModernUI() {
         if (config.hideUI) return;
 
@@ -661,6 +894,42 @@
         if (typeof resetBtn.OnClick === 'function') resetBtn.OnClick(handleResetAction);
         else if (typeof resetBtn.On === 'function') resetBtn.On('click', handleResetAction);
 
+        const aiBtn = panel.CreateButton(actionsRow);
+        await aiBtn.Async();
+        if (aiBtn.parent && aiBtn.parent.SetStyles) {
+            aiBtn.parent.SetStyles({ backgroundColor: 'rgba(0,0,0,0)', backgroundImage: 'none' });
+        }
+        aiBtn.text = "VS AI";
+        aiBtn.SetStyles({
+            backgroundColor: '#6a1b9a', color: 'white', fontSize: '18px', fontWeight: 'bold',
+            paddingTop: '8px', paddingBottom: '8px', paddingLeft: '18px', paddingRight: '18px',
+            borderRadius: '8px', borderWidth: '0px', backgroundImage: 'none', marginRight: '12px'
+        });
+        const handleAIAction = () => { try { handleAIClick(); } catch (e) { console.error("Chess: AI button error", e); } };
+        if (typeof aiBtn.OnClick === 'function') aiBtn.OnClick(handleAIAction);
+        else if (typeof aiBtn.On === 'function') aiBtn.On('click', handleAIAction);
+
+        // Which piece your pawns become when they reach the far rank (each player sets their own).
+        const promoteBtn = panel.CreateButton(actionsRow);
+        await promoteBtn.Async();
+        if (promoteBtn.parent && promoteBtn.parent.SetStyles) {
+            promoteBtn.parent.SetStyles({ backgroundColor: 'rgba(0,0,0,0)', backgroundImage: 'none' });
+        }
+        promoteBtn.text = promoteText();
+        promoteBtn.SetStyles({
+            backgroundColor: '#00695c', color: 'white', fontSize: '18px', fontWeight: 'bold',
+            paddingTop: '8px', paddingBottom: '8px', paddingLeft: '14px', paddingRight: '14px',
+            borderRadius: '8px', borderWidth: '0px', backgroundImage: 'none', marginRight: '12px'
+        });
+        const handlePromoteAction = () => {
+            const order = ['q', 'r', 'b', 'n'];
+            promoteTo = order[(order.indexOf(promoteTo) + 1) % order.length];
+            promoteBtn.text = promoteText();
+            showTurnNotice(`Pawns now promote to a ${PROMOTE_NAMES[promoteTo].toLowerCase()}`);
+        };
+        if (typeof promoteBtn.OnClick === 'function') promoteBtn.OnClick(handlePromoteAction);
+        else if (typeof promoteBtn.On === 'function') promoteBtn.On('click', handlePromoteAction);
+
         // Notice / Feedback Label
         const noticeLabel = panel.CreateLabel(undefined, actionsRow);
         await noticeLabel.Async();
@@ -683,6 +952,7 @@
             whiteSeatBtn,
             blackSeatBtn,
             resetBtn,
+            aiBtn,
             muteBtn,
             noticeLabel,
             savedPos: uiPos,
@@ -714,6 +984,14 @@
                     backgroundColor: '#ffffff',
                     color: '#111111',
                     borderColor: currentTurn === 'w' ? '#4CAF50' : '#888888',
+                    borderWidth: currentTurn === 'w' ? '3px' : '2px'
+                });
+            } else if (white.ai) {
+                state.ui.whiteSeatBtn.text = `WHITE: ${white.name} [TAKE]`;
+                state.ui.whiteSeatBtn.SetStyles({
+                    backgroundColor: '#ede7f6',
+                    color: '#4a148c',
+                    borderColor: currentTurn === 'w' ? '#4CAF50' : '#7e57c2',
                     borderWidth: currentTurn === 'w' ? '3px' : '2px'
                 });
             } else if (localUidStr && String(white.uid) === localUidStr) {
@@ -763,6 +1041,14 @@
                     borderColor: currentTurn === 'b' ? '#4CAF50' : '#666666',
                     borderWidth: currentTurn === 'b' ? '3px' : '2px'
                 });
+            } else if (black.ai) {
+                state.ui.blackSeatBtn.text = `BLACK: ${black.name} [TAKE]`;
+                state.ui.blackSeatBtn.SetStyles({
+                    backgroundColor: '#ede7f6',
+                    color: '#4a148c',
+                    borderColor: currentTurn === 'b' ? '#4CAF50' : '#7e57c2',
+                    borderWidth: currentTurn === 'b' ? '3px' : '2px'
+                });
             } else if (localUidStr && String(black.uid) === localUidStr) {
                 state.ui.blackSeatBtn.text = `BLACK: YOU (${black.name}) [LEAVE]`;
                 state.ui.blackSeatBtn.SetStyles({
@@ -801,6 +1087,10 @@
         if (state.ui.muteBtn) {
             state.ui.muteBtn.text = sounds.muted ? "🔇" : "🔊";
         }
+        if (state.ui.aiBtn) {
+            const ai = (white && white.ai) || (black && black.ai);
+            state.ui.aiBtn.text = ai ? `AI: ${ai.toUpperCase()}` : "VS AI";
+        }
     }
 
     function handleWhiteSeatClick() {
@@ -816,10 +1106,10 @@
         const whitePresent = white ? isPlayerPresent(white.uid) : false;
         const whiteIdle = white ? isSeatIdle(white, 'w') : false;
 
-        if (!white || !whitePresent || whiteIdle) {
+        if (!white || white.ai || !whitePresent || whiteIdle) {
             const newBlack = (black && String(black.uid) === localUidStr) ? null : black;
             updateSeats({ uid: localUidStr, name: local.name || "Player" }, newBlack);
-            showTurnNotice("You claimed White");
+            showTurnNotice(white && white.ai ? "You replaced the AI on White" : "You claimed White");
         } else if (String(white.uid) === localUidStr) {
             updateSeats(null, black);
             showTurnNotice("You left White");
@@ -841,10 +1131,10 @@
         const blackPresent = black ? isPlayerPresent(black.uid) : false;
         const blackIdle = black ? isSeatIdle(black, 'b') : false;
 
-        if (!black || !blackPresent || blackIdle) {
+        if (!black || black.ai || !blackPresent || blackIdle) {
             const newWhite = (white && String(white.uid) === localUidStr) ? null : white;
             updateSeats(newWhite, { uid: localUidStr, name: local.name || "Player" });
-            showTurnNotice("You claimed Black");
+            showTurnNotice(black && black.ai ? "You replaced the AI on Black" : "You claimed Black");
         } else if (String(black.uid) === localUidStr) {
             updateSeats(white, null);
             showTurnNotice("You left Black");
@@ -853,7 +1143,7 @@
         }
     }
 
-    function updateSeats(whitePlayer, blackPlayer) {
+    function updateSeats(whitePlayer, blackPlayer, kind = 'seats') {
         const fen = chessGame.getFen();
         const currentData = state.lastSpaceState || {};
         const newState = {
@@ -861,9 +1151,9 @@
             fen: currentData.fen || fen,
             whitePlayer: whitePlayer || null,
             blackPlayer: blackPlayer || null,
-            lastActionTime: Date.now()
+            lastActionTime: netNow()
         };
-        saveState(newState);
+        saveState(newState, kind);
         updateModernUI();
     }
 
@@ -873,7 +1163,7 @@
         const black = state.gameState?.blackPlayer;
         const isGameActive = chessGame && chessGame.getFen() !== STARTING_FEN;
         const isGameOver = chessGame && (chessCheck('in_checkmate', 'isCheckmate') || chessCheck('in_draw', 'isDraw') || chessCheck('in_stalemate', 'isStalemate'));
-        const isSeatClaimed = !!(white || black);
+        const isSeatClaimed = !!((white && !white.ai) || (black && !black.ai));
 
         if (isSeatClaimed && isGameActive && !isGameOver) {
             const localUidStr = local && local.uid !== undefined ? String(local.uid) : null;
@@ -899,9 +1189,11 @@
             ...currentData,
             fen: 'reset',
             lastMove: null,
-            lastActionTime: Date.now()
+            moveSquares: null,
+            pgn: null,
+            lastActionTime: netNow()
         };
-        saveState(boardState);
+        saveState(boardState, 'reset');
 
         console.log("Optimistically resetting local board.");
         chessGame.reset();
@@ -1302,8 +1594,8 @@
             const newColor = hexToVector4(hexColor);
             // If board is hidden, adjust tile alpha.
             if (config.hideBoard && go.name.startsWith("Tile_")) {
-                if (hexColor === COLORS.selected || hexColor === COLORS.valid) {
-                    newColor.w = 0.5; // Make selection/valid moves semi-transparent
+                if (hexColor === COLORS.selected || hexColor === COLORS.valid || hexColor === COLORS.highlight) {
+                    newColor.w = 0.5; // Make selection, valid moves and the last move semi-transparent
                 } else {
                     newColor.w = 0; // Keep normal tiles fully transparent
                 }
@@ -1349,6 +1641,7 @@
         const prev = sounds.prev;
         sounds.prev = JSON.parse(key);
         sounds.prevKey = key;
+        if (prev) { try { noteLastMove(prev, sounds.prev); } catch (e) { console.warn("Last move marker error", e); } }
         if (sounds.live && prev) {
             try { chooseSounds(prev, sounds.prev); } catch (e) { console.warn("Sound error", e); }
         }
@@ -1454,6 +1747,48 @@
     }
 
     // The piece placement part of a FEN as 64 characters, '.' for empty squares.
+    // The squares a move changes: from and to, the rook's two squares when castling, and the taken
+    // pawn's square for en passant. Saved with each move (moveSquares), so the last-move tint comes
+    // from the saved game rather than from guessing at the difference between two boards.
+    function moveSquaresOf(m) {
+        if (!m) return [];
+        const out = [m.from, m.to];
+        const rank = m.from[1];
+        if (m.flags.includes('k')) out.push('h' + rank, 'f' + rank);
+        if (m.flags.includes('q')) out.push('a' + rank, 'd' + rank);
+        if (m.flags.includes('e')) out.push(m.to[0] + m.from[1]);
+        return out;
+    }
+    // Writes with a move carry its squares and the game so far (PGN), so another client, or this one
+    // after a reload, has the history that threefold repetition needs.
+    function withMove(boardState) {
+        boardState.moveSquares = moveSquaresOf(chessGame.lastMoveMade);
+        try { boardState.pgn = chessGame.chess.pgn(); } catch (e) { boardState.pgn = null; }
+        return boardState;
+    }
+    // Loads a saved game into chessGame: from its PGN when it has one that leads to its position,
+    // else from its FEN.
+    // Returns false if the saved position couldn't be loaded (the game is left as it was).
+    function loadSavedGame(gameState) {
+        if (gameState.fen === 'reset') { chessGame.reset(); return true; }
+        if (!gameState.fen) return false;
+        // A PGN that starts from a set-up position ([FEN "..."]) whose en passant square can't be real isn't
+        // replayed: the saved FEN is used instead, with that square cleared (see sanitizeEp).
+        // (the tag in any letter case, the last one if there are several: as chess.js reads it)
+        const setup = typeof gameState.pgn === 'string' ? [...gameState.pgn.matchAll(/\[FEN\s+"([^"]*)"\]/gi)].pop() : null;
+        if (gameState.pgn && !(setup && sanitizeEp(setup[1]) !== setup[1])) {
+            // Tried on a spare engine first: the game only changes once the PGN is known to lead to the
+            // saved position (the whole FEN: castling, en passant and move counters too).
+            const replay = c => { if (typeof c.loadPgn === 'function') c.loadPgn(gameState.pgn); else c.load_pgn(gameState.pgn); };
+            try {
+                const t = new Chess();
+                replay(t);
+                if (t.fen() === gameState.fen) { chessGame.chess = t; return true; } // already restored: use it
+            } catch (e) { console.warn("Chess: saved PGN didn't load, using the FEN", e); }
+        }
+        return chessGame.loadFen(gameState.fen); // keeps the current game if the FEN is invalid
+    }
+
     function fenSquares(fen) {
         return fen.split(' ')[0].replace(/\d/g, d => '.'.repeat(+d)).replace(/\//g, '');
     }
@@ -1544,6 +1879,272 @@
         return `${toMove}'s turn`;
     }
 
+    // --- AI ---
+    // Picks a move for the side to move in `chess` (a chess.js game, left as it was found).
+    // Returns a verbose chess.js move or null. Plain alpha-beta search over chess.js's own move
+    // list, scoring material and where the pieces stand; captures are followed to the end so it
+    // doesn't stop counting in the middle of an exchange.
+    //   easy: looks 1 move ahead with a lot of randomness: it blunders pieces now and then
+    //   medium: looks 2 moves ahead, a little randomness
+    //   hard: looks as far ahead as it can in about 1.5 seconds (usually 3-4 moves)
+    // Easy and medium stop after 0.8 seconds, so they are never slow.
+    // It doesn't know openings or endgame technique, so a club player will beat it.
+    const ChessAI = (() => {
+        const VALUE = { p: 100, n: 320, b: 330, r: 500, q: 900, k: 0 };
+        // Piece-square tables, from White's side, rank 8 first (as the board is drawn).
+        const PST = {
+            p: [0, 0, 0, 0, 0, 0, 0, 0, 50, 50, 50, 50, 50, 50, 50, 50, 10, 10, 20, 30, 30, 20, 10, 10, 5, 5, 10, 25, 25, 10, 5, 5,
+                0, 0, 0, 20, 20, 0, 0, 0, 5, -5, -10, 0, 0, -10, -5, 5, 5, 10, 10, -20, -20, 10, 10, 5, 0, 0, 0, 0, 0, 0, 0, 0],
+            n: [-50, -40, -30, -30, -30, -30, -40, -50, -40, -20, 0, 0, 0, 0, -20, -40, -30, 0, 10, 15, 15, 10, 0, -30, -30, 5, 15, 20, 20, 15, 5, -30,
+                -30, 0, 15, 20, 20, 15, 0, -30, -30, 5, 10, 15, 15, 10, 5, -30, -40, -20, 0, 5, 5, 0, -20, -40, -50, -40, -30, -30, -30, -30, -40, -50],
+            b: [-20, -10, -10, -10, -10, -10, -10, -20, -10, 0, 0, 0, 0, 0, 0, -10, -10, 0, 5, 10, 10, 5, 0, -10, -10, 5, 5, 10, 10, 5, 5, -10,
+                -10, 0, 10, 10, 10, 10, 0, -10, -10, 10, 10, 10, 10, 10, 10, -10, -10, 5, 0, 0, 0, 0, 5, -10, -20, -10, -10, -10, -10, -10, -10, -20],
+            r: [0, 0, 0, 0, 0, 0, 0, 0, 5, 10, 10, 10, 10, 10, 10, 5, -5, 0, 0, 0, 0, 0, 0, -5, -5, 0, 0, 0, 0, 0, 0, -5,
+                -5, 0, 0, 0, 0, 0, 0, -5, -5, 0, 0, 0, 0, 0, 0, -5, -5, 0, 0, 0, 0, 0, 0, -5, 0, 0, 0, 5, 5, 0, 0, 0],
+            q: [-20, -10, -10, -5, -5, -10, -10, -20, -10, 0, 0, 0, 0, 0, 0, -10, -10, 0, 5, 5, 5, 5, 0, -10, -5, 0, 5, 5, 5, 5, 0, -5,
+                0, 0, 5, 5, 5, 5, 0, -5, -10, 5, 5, 5, 5, 5, 0, -10, -10, 0, 5, 0, 0, 0, 0, -10, -20, -10, -10, -5, -5, -10, -10, -20],
+            k: [-30, -40, -40, -50, -50, -40, -40, -30, -30, -40, -40, -50, -50, -40, -40, -30, -30, -40, -40, -50, -50, -40, -40, -30, -30, -40, -40, -50, -50, -40, -40, -30,
+                -20, -30, -30, -40, -40, -30, -30, -20, -10, -20, -20, -20, -20, -20, -20, -10, 20, 20, 0, 0, 0, 0, 20, 20, 20, 30, 10, 0, 0, 10, 30, 20]
+        };
+        // Worth of `piece` of `color` on `square` ('e4'), for that colour.
+        const worth = (piece, color, square) => {
+            const file = square.charCodeAt(0) - 97, rank = square.charCodeAt(1) - 48;
+            const row = color === 'w' ? 8 - rank : rank - 1;
+            return VALUE[piece] + PST[piece][row * 8 + file];
+        };
+        // Score change for the side making move `m`.
+        const gain = m => {
+            let g = worth(m.promotion || m.piece, m.color, m.to) - worth(m.piece, m.color, m.from);
+            if (m.captured) {
+                const other = m.color === 'w' ? 'b' : 'w';
+                const at = m.flags.includes('e') ? m.to[0] + m.from[1] : m.to;
+                g += worth(m.captured, other, at);
+            }
+            if (m.flags.includes('k')) g += 30; // castling: the rook move isn't counted, so a small bonus instead
+            if (m.flags.includes('q')) g += 20;
+            return g;
+        };
+        // Score of the whole board for White.
+        const evaluate = chess => {
+            let s = 0;
+            const board = chess.board();
+            for (let row = 0; row < 8; row++) for (let file = 0; file < 8; file++) {
+                const p = board[row][file];
+                if (!p) continue;
+                const sq = String.fromCharCode(97 + file) + (8 - row);
+                s += p.color === 'w' ? worth(p.type, 'w', sq) : -worth(p.type, 'b', sq);
+            }
+            return s;
+        };
+        const call = (chess, oldName, newName) => typeof chess[newName] === 'function' ? chess[newName]() : chess[oldName]();
+        const MATE = 100000;
+        // Captures first, most valuable victim by least valuable attacker; promotions too.
+        const order = moves => moves.sort((a, b) =>
+            ((b.captured ? 10 * VALUE[b.captured] - VALUE[b.piece] : 0) + (b.promotion ? 800 : 0)) -
+            ((a.captured ? 10 * VALUE[a.captured] - VALUE[a.piece] : 0) + (a.promotion ? 800 : 0)));
+        let deadline = Infinity, timedOut = false, nodes = 0;
+        const tick = () => { if ((++nodes & 127) === 0 && steadyNow() > deadline) timedOut = true; return timedOut; };
+        // Only captures, until things are quiet. `score` is for the side to move.
+        // In check there is no standing pat: every legal evasion is searched, quiet ones too (none: mated).
+        const quiesce = (chess, score, alpha, beta, depth) => {
+            if (tick()) return 0;
+            const inCheck = call(chess, 'in_check', 'isCheck');
+            const all = chess.moves({ verbose: true });
+            if (!all.length) return inCheck ? -MATE : 0; // mated, or stalemate (a draw), before standing pat
+            if (!inCheck) {
+                if (score >= beta) return score;
+                if (score > alpha) alpha = score;
+                if (depth <= 0) return score;
+            } else if (depth <= 0) return score; // depth limit: no further search
+            const caps = order(inCheck ? all : all.filter(m => m.captured || m.promotion));
+            for (const m of caps) {
+                const g = gain(m);
+                chess.move(m);
+                const v = -quiesce(chess, -(score + g), -beta, -alpha, depth - 1);
+                chess.undo();
+                if (timedOut) return 0;
+                if (v >= beta) return v;
+                if (v > alpha) alpha = v;
+            }
+            return alpha;
+        };
+        const search = (chess, score, depth, alpha, beta, ply) => {
+            if (tick()) return 0;
+            const moves = chess.moves({ verbose: true });
+            if (!moves.length) return call(chess, 'in_check', 'isCheck') ? -MATE + ply : 0;
+            if (call(chess, 'in_draw', 'isDraw')) return 0; // insufficient material, threefold, fifty moves
+            if (depth <= 0) return quiesce(chess, score, alpha, beta, 4);
+            let best = -Infinity;
+            for (const m of order(moves)) {
+                const g = gain(m);
+                chess.move(m);
+                const v = -search(chess, -(score + g), depth - 1, -beta, -alpha, ply + 1);
+                chess.undo();
+                if (timedOut) return 0;
+                if (v > best) best = v;
+                if (v > alpha) alpha = v;
+                if (alpha >= beta) break;
+            }
+            return best;
+        };
+        // Every move with its score at `depth`, best first; null if time ran out. Unless `exact`,
+        // only the best move's score is exact (the others are only shown to be worse), which is faster.
+        const rootScores = (chess, depth, exact, first) => {
+            const base = evaluate(chess) * (chess.turn() === 'w' ? 1 : -1);
+            const moves = order(chess.moves({ verbose: true }));
+            if (first) moves.sort((a, b) => (b.san === first ? 1 : 0) - (a.san === first ? 1 : 0));
+            const out = [];
+            let alpha = -Infinity;
+            for (const m of moves) {
+                const g = gain(m);
+                chess.move(m);
+                const v = -search(chess, -(base + g), depth - 1, -Infinity, exact ? Infinity : -alpha + 1, 1);
+                chess.undo();
+                if (timedOut) return null;
+                out.push({ m, v });
+                if (v > alpha) alpha = v;
+            }
+            return out.sort((a, b) => b.v - a.v);
+        };
+        const pickNoisy = (scored, noise) => {
+            let best = null, bestV = -Infinity;
+            for (const s of scored) {
+                const v = s.v + (Math.random() * 2 - 1) * noise;
+                if (v > bestV) { bestV = v; best = s.m; }
+            }
+            return best;
+        };
+        return {
+            choose(chess, level) {
+                const moves = chess.moves({ verbose: true });
+                if (!moves.length) return null;
+                if (level === 'easy' && Math.random() < 0.25) return moves[Math.floor(Math.random() * moves.length)];
+                // Each level thinks for at most this long; a search cut short keeps the last full answer.
+                deadline = steadyNow() + (level === 'hard' ? 1500 : 800);
+                timedOut = false;
+                let scored = rootScores(chess, 1, true);
+                if (scored && level === 'medium') scored = rootScores(chess, 2, true) || scored;
+                if (scored && level === 'hard') {
+                    for (let depth = 2; depth <= 8; depth++) {
+                        const r = rootScores(chess, depth, false, scored[0].m.san);
+                        if (!r) break;
+                        scored = r;
+                        if (Math.abs(scored[0].v) > MATE / 2) break;
+                    }
+                }
+                deadline = Infinity; timedOut = false;
+                if (!scored) return order(moves)[0]; // no time even for 1 move ahead: best capture, if any
+                if (level === 'easy') return pickNoisy(scored, 150);
+                if (level === 'medium') return pickNoisy(scored, 25);
+                return scored[0].m;
+            }
+        };
+    })();
+
+    // --- AI player ---
+    // VS AI puts the AI in a free seat ({ uid: 'ai', name, ai: level } in whitePlayer/blackPlayer,
+    // so everyone sees it), then steps through the levels, then removes it. Exactly one client plays
+    // for it: the human seated opposite, or the lowest uid in the space when nobody is seated. Anyone
+    // can click the AI's seat to take it over.
+    const AI_LEVELS = ['easy', 'medium', 'hard'];
+    const aiName = level => `AI (${level.charAt(0).toUpperCase()}${level.slice(1)})`;
+    const aiSeat = level => ({ uid: 'ai', name: aiName(level), ai: level });
+
+    function handleAIClick() {
+        const local = getLocalUser();
+        if (!local || local.uid === undefined) return showTurnNotice("Could not determine your user ID");
+        const me = String(local.uid);
+        const white = state.gameState?.whitePlayer || null;
+        const black = state.gameState?.blackPlayer || null;
+        const humans = [white, black].filter(p => p && !p.ai && isPlayerPresent(p.uid));
+        const isGameActive = chessGame && chessGame.getFen() !== STARTING_FEN;
+        if (isGameActive && humans.length && !humans.some(p => String(p.uid) === me) && !isSpaceHost()) {
+            return showTurnNotice("Only the seated players can change the AI");
+        }
+        if ((white && white.ai) || (black && black.ai)) {
+            const current = (white && white.ai) || black.ai;
+            const next = AI_LEVELS[AI_LEVELS.indexOf(current) + 1];
+            const seat = next ? aiSeat(next) : null;
+            if (white && white.ai) updateSeats(seat, black, 'ai'); else updateSeats(white, seat, 'ai');
+            return showTurnNotice(next ? `AI is now ${next}` : "AI removed");
+        }
+        const free = p => !p || !isPlayerPresent(p.uid);
+        // Seated: the AI takes the other side. Not seated: it plays Black, so you can go first.
+        if (white && String(white.uid) === me) {
+            if (!free(black)) return showTurnNotice("No free seat for the AI");
+            updateSeats(white, aiSeat(AI_LEVELS[0]), 'ai');
+        } else if (black && String(black.uid) === me) {
+            if (!free(white)) return showTurnNotice("No free seat for the AI");
+            updateSeats(aiSeat(AI_LEVELS[0]), black, 'ai');
+        } else if (free(black)) {
+            updateSeats(white, aiSeat(AI_LEVELS[0]), 'ai');
+        } else if (free(white)) {
+            updateSeats(aiSeat(AI_LEVELS[0]), black, 'ai');
+        } else {
+            return showTurnNotice("No free seat for the AI");
+        }
+        showTurnNotice(`${aiName(AI_LEVELS[0])} joined`);
+    }
+
+    // The one client that plays for the AI: the first human seated, else the lowest uid here.
+    function chessAIDriver() {
+        const scene = BS.BanterScene.GetInstance();
+        const seats = [state.gameState?.whitePlayer, state.gameState?.blackPlayer];
+        const human = seats.find(p => p && !p.ai && isPlayerPresent(p.uid));
+        if (human) return String(human.uid);
+        const uids = Object.keys(scene.users || {}).map(String);
+        const me = localUid();
+        if (me && !uids.includes(me)) uids.push(me);
+        return uids.sort()[0] || null;
+    }
+
+    // On the AI's turn the driver waits a moment, then thinks and plays, unless something changed
+    // meanwhile. Rechecked on every state and every 2 seconds.
+    const chessAI = { timer: null, pending: null, at: 0 };
+    function checkChessAI() {
+        if (!chessGame || !state.gameState) return;
+        const side = chessGame.chess.turn();
+        const seat = side === 'w' ? state.gameState.whitePlayer : state.gameState.blackPlayer;
+        // Checked in this order so a human's turn costs no move generation; game over includes draws
+        // (stalemate, repetition, the 50-move rule, too little material).
+        if (!seat || !seat.ai || chessAIDriver() !== localUid() || chessCheck('game_over', 'isGameOver')) {
+            clearTimeout(chessAI.timer);
+            chessAI.timer = null;
+            chessAI.pending = null;
+            return;
+        }
+        const tag = `${chessGame.getFen()}|${seat.ai}`;
+        if (chessAI.pending === tag && steadyNow() - chessAI.at < 10000) return;
+        clearTimeout(chessAI.timer);
+        chessAI.pending = tag;
+        chessAI.at = steadyNow();
+        chessAI.timer = setTimeout(() => {
+            chessAI.timer = null;
+            const nowSeat = chessGame.chess.turn() === 'w' ? state.gameState?.whitePlayer : state.gameState?.blackPlayer;
+            if (!nowSeat || !nowSeat.ai || `${chessGame.getFen()}|${nowSeat.ai}` !== tag) return;
+            if (chessAIDriver() !== localUid() || chessCheck('game_over', 'isGameOver')) return; // someone else drives the AI now, or the game ended
+            try { playChessAI(side, nowSeat.ai); } catch (e) { console.error("Chess: AI move failed", e); }
+        }, 600 + Math.random() * 400);
+    }
+
+    function playChessAI(side, level) {
+        const fenBefore = chessGame.getFen();
+        const move = ChessAI.choose(chessGame.chess, level);
+        // Only play it on the position it was found for, and only while still the AI's driver.
+        if (!move || chessGame.chess.turn() !== side || chessGame.getFen() !== fenBefore || chessAIDriver() !== localUid()) return;
+        if (!chessGame.makeMove({ from: move.from, to: move.to, promotion: move.promotion || 'q' })) return;
+        const boardState = withMove(stampMove({
+            ...(state.lastSpaceState || {}),
+            fen: chessGame.getFen(),
+            lastActionTime: netNow()
+        }, side));
+        boardState.lastMove.uid = 'ai'; // not the driver's own move, so their turn cooldown doesn't apply
+        saveState(boardState, 'aimove');
+        syncBoard();
+        clearSelection();
+        updateModernUI();
+    }
+
     function handleSquareClick(squareId) {
         const game = chessGame;
         const side = game.chess.turn();
@@ -1551,6 +2152,18 @@
         const localUidStr = local && local.uid !== undefined ? String(local.uid) : null;
         const white = state.gameState?.whitePlayer;
         const black = state.gameState?.blackPlayer;
+        const seatToMove = side === 'w' ? white : black;
+        // A drawn game (repetition, fifty moves, insufficient material) still has legal moves: stop here.
+        if (chessCheck('game_over', 'isGameOver')) {
+            // With hideUI there is no Reset button: a click on the board after the game ends starts a new one.
+            if (config.hideUI) { handleResetClick(); return; }
+            showTurnNotice("The game is over. Press Reset for a new one");
+            return;
+        }
+        if (seatToMove && seatToMove.ai) {
+            if (!chessCheck('game_over', 'isGameOver')) showTurnNotice("The AI is thinking...");
+            return;
+        }
 
         // Seat check: if a seat is claimed, only the seated player can move for that side.
         // If the player disconnected or is idle (>90s), allow another player to take over.
@@ -1595,15 +2208,15 @@
             return;
         }
 
-        const move = { from: state.selectedSquare, to: squareId, promotion: 'q' };
+        const move = { from: state.selectedSquare, to: squareId, promotion: promoteTo };
         if (game.makeMove(move)) {
             const fen = game.getFen();
             const currentData = state.lastSpaceState || {};
-            const boardState = stampMove({
+            const boardState = withMove(stampMove({
                 ...currentData,
                 fen: fen,
-                lastActionTime: Date.now()
-            }, side);
+                lastActionTime: netNow()
+            }, side));
             saveState(boardState);
 
             console.log("Optimistically syncing local board after move.");
@@ -1628,6 +2241,41 @@
                 if (state.tiles[id]) setMaterialColor(state.tiles[id], isWhite ? COLORS.white : COLORS.black);
             }
         }
+        for (const id of lastMoveSquares) {
+            if (state.tiles[id]) setMaterialColor(state.tiles[id], COLORS.highlight);
+        }
+    }
+
+    // --- Last move ---
+    // The squares of the last move (both king and rook when castling) are tinted, so everyone can see
+    // what just happened. Worked out by comparing each new position with the one before (see
+    // soundForState), so after joining it shows from the next move. A position change also clears any
+    // selection made on the old position.
+    let lastMoveSquares = [];
+    function noteLastMove(prev, next) {
+        if (!prev.fen || !next.fen) return;
+        // An explicit reset (or a game back at the start) has no move to show.
+        if (next.fen === 'reset' || next.fen === STARTING_FEN) { lastMoveSquares = []; clearSelection(); return; }
+        if (fenSquares(prev.fen) === fenSquares(next.fen)) return;
+        const saved = state.gameState;
+        if (saved && Array.isArray(saved.moveSquares) && saved.moveSquares.length && saved.fen && fenSquares(saved.fen) === fenSquares(next.fen)) {
+            lastMoveSquares = saved.moveSquares.slice();
+        } else {
+            // An older save without the squares: show them only if one legal move leads from the old
+            // position to the new one.
+            lastMoveSquares = [];
+            try {
+                const t = new Chess(prev.fen);
+                const want = fenSquares(next.fen);
+                for (const m of t.moves({ verbose: true })) {
+                    t.move(m);
+                    const hit = fenSquares(t.fen()) === want;
+                    t.undo();
+                    if (hit) { lastMoveSquares = moveSquaresOf(m); break; }
+                }
+            } catch (e) { lastMoveSquares = []; }
+        }
+        clearSelection();
     }
 
     async function getSpaceStateValue(key) {
@@ -1659,19 +2307,8 @@
                 if (val) {
                     try {
                         const gameState = JSON.parse(val);
-                        state.gameState = gameState;
-                        state.lastSpaceState = gameState;
-                        loadLastMove(gameState);
                         console.log("Syncing game state from space:", gameState);
-                        if (gameState.fen === 'reset') {
-                            chessGame.reset();
-                            syncBoard();
-                            clearSelection();
-                        } else if (gameState.fen) {
-                            chessGame.loadFen(gameState.fen);
-                            syncBoard();
-                        }
-                        updateModernUI();
+                        applySpaceState(gameState);
                     } catch (err) {
                         console.error("Error parsing game state:", err);
                     }
@@ -1722,10 +2359,12 @@
                 state.lastSpaceState = gameState;
                 loadLastMove(gameState);
                 console.log("Loaded initial game state:", gameState);
-                if (gameState.fen === 'reset') {
-                    chessGame.reset();
-                } else if (gameState.fen) {
-                    chessGame.loadFen(gameState.fen);
+                if (gameState && gameState.fen && (gameState.fen === 'reset' || loadSavedGame(gameState))) {
+                    noteAction(gameState, true);
+                    lastGoodState = gameState;
+                } else {
+                    console.warn("Chess: saved game didn't load; starting from the start", gameState);
+                    resetToStart();
                 }
             } catch (err) {
                 console.error("Error parsing initial game state:", err);
@@ -1734,6 +2373,8 @@
         await syncBoard();
         updateModernUI();
         startSounds();
+        setInterval(checkChessAI, 2000); // a driver who left is replaced; a lost AI move is retried
+        checkChessAI();
         
         // The board is now synced only through space state changes.
     }
