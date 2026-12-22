@@ -518,12 +518,16 @@
         reset: "The reset didn't go through. Press RESET again"
     };
     function confirmWrite(gameState) {
-        const hit = gameState && gameState.writeId ? sentWrites.find(w => w.id === gameState.writeId) : null;
-        if (!hit) return;
-        const settled = new Set([hit.id, ...hit.covers]);
+        const id = gameState && gameState.writeId;
+        if (!id) return;
+        const hit = sentWrites.find(w => w.id === id);
+        // (also a write of ours whose timer has run out, showing up late: see carried)
+        const settled = new Set([id, ...(hit ? hit.covers : [])]);
         for (let k = sentWrites.length - 1; k >= 0; k--) {
             if (settled.has(sentWrites[k].id)) { clearTimeout(sentWrites[k].timer); sentWrites.splice(k, 1); }
         }
+        // What those writes did is no longer reported with a newer write that carried it on.
+        for (const w of sentWrites) if (w.carried) w.carried = w.carried.filter(([x]) => !settled.has(x));
     }
     function saveState(boardState, kind = 'move') {
         const builtOn = boardState.writeId;
@@ -536,10 +540,13 @@
             const k = sentWrites.indexOf(entry);
             if (k < 0) return;
             sentWrites.splice(k, 1);
-            const kinds = [...new Set([kind, ...(entry.carried || [])])];
-            // A newer write of ours built on this one still carries it: that one decides (reported with it if lost).
+            // [write id, kind] of each thing this write did that hasn't shown up: its own and those carried on to it.
+            const items = [[entry.id, kind], ...(entry.carried || [])];
+            const kinds = [...new Set(items.map(([, x]) => x))];
+            // A newer write of ours built on this one still carries it: that one decides (reported with it if lost,
+            // and not once a state that has this write shows up).
             const heir = sentWrites.find(w => w.covers.includes(entry.id));
-            if (heir) { heir.carried = [...new Set([...(heir.carried || []), ...kinds])]; return; }
+            if (heir) { heir.carried = [...(heir.carried || []), ...items]; return; }
             showTurnNotice(kinds.map(x => LOST[x] || LOST.move).join(' / '));
             if (!sentWrites.length) reloadFromSpace(); // the board was already changed here: show the saved game again
         }, 5000);
