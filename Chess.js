@@ -617,9 +617,8 @@
     const sounds = { files: SOUND_FILES, cache: {}, live: false, prev: null, prevKey: null, muted: false };
     try { sounds.muted = localStorage.getItem(MUTE_KEY) === '1'; } catch (e) { }
 
-    async function initializeBoard() {
-        console.log("Chess: Setup Started");
-
+    // The board and its panel, built whenever the player comes near (see showGame).
+    async function buildBoard() {
         state.boardRoot = await new BS.GameObject("ChessBoardRoot");
 
         // Transform
@@ -632,7 +631,6 @@
         rootTrans.localScale = config.boardScale;         // Apply Scale
 
         // Visuals container for 3D board geometry (frame, tiles, pieces, lights)
-        // Can be toggled safely via SetActive(!culled) without breaking BanterUI
         state.boardVisuals = await new BS.GameObject("ChessBoardVisuals");
         await state.boardVisuals.SetParent(state.boardRoot, false);
         let visTrans = await state.boardVisuals.AddComponent(new BS.Transform());
@@ -652,22 +650,24 @@
             await lightGO.AddComponent(new BS.Light(1, new BS.Vector4(1, 1, 1, 1), 1, 0.1));
         }
 
-        console.log("Board Initialized with Config:", config);
-
         // Modern UI Panel replaces old 3D box reset/turn buttons
         await buildModernUI();
 
         if (!config.hideBoard) await createBoardFrame();
         await generateTiles();
+    }
+
+    async function initializeBoard() {
+        console.log("Chess: Setup Started with Config:", config);
 
         // Refresh the seats now and then, so idle and disconnected players show up.
         setInterval(updateModernUI, 10000);
 
-        // Switch the game off when the local player is far away
-        setupDistanceCulling();
-
         // Networking Setup & Initial Board Sync
-        await setupBanterStateListeners();
+        setupBanterStateListeners().catch(e => console.error("Chess: could not follow the saved game", e));
+
+        // Build the board, now or once the local player comes near
+        await startGame();
     }
 
     // A wooden frame round the squares, a little higher than them.
@@ -722,7 +722,7 @@
         billboard.enableXAxis = false;
 
         const panel = await uiObj.AddComponent(new BS.BanterUI(new BS.Vector2(650, 270), false));
-        const rootEl = panel.CreateVisualElement();
+        const rootEl = state.panelRootEl = panel.CreateVisualElement();
         await rootEl.Async();
 
         rootEl.SetStyles({
@@ -1210,55 +1210,107 @@
         updateModernUI();
     }
 
-    // --- Distance-based Object Culling ---
-    let isCulled = false;
-    let cullingInterval = null;
-
-    function setupDistanceCulling() {
-        if (config.cullDistance <= 0 || cullingInterval) return;
-        // Checks once a second; does nothing until the player's head position is known.
-        cullingInterval = setInterval(updateCulling, 1000);
+    // Deletes an object and everything in it. The SDK's page takes only the object itself off its list and
+    // keeps all its children, so without this the list would grow with every rebuild.
+    function destroyTree(obj) {
+        try {
+            const inside = new Map(); // each object's children
+            for (const o of Object.values(obj.scene.objects)) {
+                const id = String(o.parent);
+                if (inside.has(id)) inside.get(id).push(o);
+                else inside.set(id, [o]);
+            }
+            const forget = parent => {
+                const id = String(parent.unityId);
+                const children = parent.unityId ? inside.get(id) : null;
+                if (!children) return;
+                inside.delete(id);
+                for (const o of children) {
+                    forget(o);
+                    o.Destroy(true); // off the page's list only: Unity deletes it along with obj
+                }
+            };
+            forget(obj);
+        } catch (e) { console.warn("Could not clear a deleted object's children", e); }
+        obj.Destroy();
     }
 
-    function updateCulling() {
-        if (config.cullDistance <= 0 || !state.boardRoot) {
-            if (isCulled) setCulled(false);
-            return;
-        }
+    // --- Deleting the board when far away ---
+    // Beyond `cullDistance` metres the whole game (board, pieces, UI panel) is deleted, and it is built
+    // again when the local player comes back, so a board nobody is near costs next to nothing. It is never
+    // shrunk to nothing instead: the SDK drops a panel whose scale is 0. Incoming moves are still tracked
+    // meanwhile, and the seats, the AI and the sounds don't need the board.
+    let isCulled = true; // whether there is no board now; nothing is drawn then
+    let changing = false; // one change at a time: a player may turn round while the board is being built
+    let retryAt = 0;
 
+    async function showGame() {
+        try {
+            await buildBoard();
+            isCulled = false;
+            await syncBoard();
+            clearSelection(); // also tints the last move's squares
+        } catch (e) {
+            retryAt = steadyNow() + 10000;
+            await deleteGame(); // whatever was built of it
+            throw e;
+        }
+        updateModernUI();
+    }
+
+    async function deleteGame() {
+        isCulled = true;
+        // Pieces being drawn finish first, so none are left behind without their board.
+        await Promise.race([Promise.allSettled([redrawing]), new Promise(r => setTimeout(r, 8000))]);
+        const rootEl = state.panelRootEl;
+        state.ui = state.info = state.panelRootEl = null;
+        // The panel's elements go before its object: deleting only the object leaves them all in the
+        // page's list of elements, which would grow with every rebuild.
+        if (rootEl) {
+            try { rootEl.Destroy(); } catch (e) { console.warn("Chess: could not delete the panel", e); }
+            await new Promise(r => setTimeout(r, 60));
+        }
+        const root = state.boardRoot;
+        state.boardRoot = state.boardVisuals = state.piecesRoot = state.selectedSquare = null;
+        state.tiles = {};
+        state.pieces = {};
+        if (root) destroyTree(root);
+    }
+
+    // Metres from the local player's head to the board; null while that isn't known yet.
+    function distance() {
         const head = headTracker();
         const p = head.markerPos || head.posePos;
-        if (!p) return;
-
         const bPos = config.boardPosition;
-        const dist = Math.hypot(p.x - bPos.x, p.y - bPos.y, p.z - bPos.z);
-        // Switch off past cullDistance, back on a metre inside it, so it doesn't flicker at the edge.
-        const shouldCull = isCulled ? dist > config.cullDistance - 1 : dist > config.cullDistance;
-
-        if (shouldCull !== isCulled) {
-            setCulled(shouldCull);
-        }
+        return p ? Math.hypot(p.x - bPos.x, p.y - bPos.y, p.z - bPos.z) : null;
     }
 
-    // Turns the whole game off (board, pieces, UI panel) when the local player is far from it, and
-    // back on. The board is switched off with SetActive, and the root is shrunk to nothing, which
-    // hides the UI panel. The panel isn't removed and built again (the app doesn't free everything a
-    // deleted UI panel used, so that leaked memory each time), nor switched off (a BanterUI panel
-    // loses its contents when it is switched off and on).
-    // While off, incoming moves are still tracked; the pieces are redrawn when it comes back on.
-    function setCulled(culled) {
-        isCulled = culled;
-        if (!state.boardRoot) return;
-        try {
-            if (state.boardVisuals) state.boardVisuals.SetActive(!culled);
-            state.boardRoot.GetComponent(BS.ComponentType.Transform).localScale = culled ? new BS.Vector3(0, 0, 0) : config.boardScale;
-        } catch (e) {
-            console.warn("Chess: Could not switch the board on/off", e);
+    async function checkDistance() {
+        const d = distance();
+        if (changing || d === null || steadyNow() < retryAt) return;
+        // Deleted past cullDistance, built again a metre inside it, so it doesn't flicker at the edge.
+        const off = isCulled ? d > config.cullDistance - 1 : d > config.cullDistance;
+        if (off === isCulled) return;
+        changing = true;
+        try { await (off ? deleteGame() : showGame()); }
+        catch (e) { console.warn("Chess: could not build or delete the board", e); }
+        finally { changing = false; }
+    }
+
+    // Shows the game for the first time, unless the player is far from it. Their position can take a
+    // moment to arrive; if it doesn't, the game is shown anyway.
+    async function startGame() {
+        if (config.cullDistance > 0) {
+            for (let i = 0; i < 20 && distance() === null; i++) await new Promise(r => setTimeout(r, 250));
+            setInterval(checkDistance, 1000);
+            if (distance() > config.cullDistance) return;
         }
-        if (!culled) {
-            syncBoard();
-            updateModernUI();
-        }
+        changing = true;
+        try { await showGame(); }
+        catch (e) {
+            console.error("Chess: could not build the board", e);
+            if (!(config.cullDistance > 0)) setTimeout(() => showGame().catch(err => console.error("Chess: could not build the board", err)), 10000);
+        } finally { changing = false; }
     }
 
     async function createBanterObject(name, parent, posLocal, colorHex, geometryType, dims) {
@@ -1469,7 +1521,7 @@
     function syncBoard() {
         soundForState();
         redrawAgain = true;
-        // While the game is switched off nothing is drawn; setCulled(false) redraws.
+        // While there is no board nothing is drawn; showGame draws it once it is built.
         if (!redrawing && !isCulled) {
             redrawing = (async () => {
                 await null; // so `redrawing` is set before the finally below can clear it
