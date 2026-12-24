@@ -10,6 +10,7 @@ To try it, open <https://chess.firer.at> in Altspace or Banter.
 
 - Full chess rules, with legal move checking
 - A floating panel showing whose turn it is, with seats, Reset, Mute and an (i) button: who made it, a link to the setup guide, and a Donate button that opens the donate panel in front of the game
+- A bar under the panel moves it: click the bar, take the panel where you want it, and click again to put it down. On desktop the scroll wheel brings it closer or sends it further. Each player moves only their own copy, until they reload the world
 - Seat locking: claim White or Black so only you can move that side. While a game is under way, only its seated players can reset it (or anyone, once a seat is left idle or empty)
 - Switches itself off when you are far away, so it costs nothing elsewhere in the world
 - Several independent boards in one world
@@ -79,7 +80,7 @@ Settings can also go in the URL, as in older setups: `https://chess.firer.at/Che
 | `boardRotation` | `rotation`, `board-rotation` | `0 0 0` | Board rotation in degrees (x y z). |
 | `boardScale` | `scale`, `board-scale` | `1` | Board scale: one number, or x y z. |
 | `hideUI` | `hide-ui` | `false` | `true` hides the UI panel (turn, seats, Reset, Mute). |
-| `scoreboardPosition` | `scoreboard-position`, `ui-position`, `panel-position` | `0 1 0` | Position of the UI panel, relative to the board centre. `0 0 0` uses the default. The panel turns to face each player. |
+| `scoreboardPosition` | `scoreboard-position`, `ui-position`, `panel-position` | `0 1 0` | Position of the UI panel, relative to the board centre. `0 0 0` uses the default. The panel turns to face each player. Each player can move their own copy with the bar under it. |
 | `scoreboardRotation` | `scoreboard-rotation`, `ui-rotation`, `panel-rotation` | `0 0 0` | UI panel rotation. |
 | `scoreboardScale` | `scoreboard-scale`, `ui-scale`, `panel-scale` | `1` | UI panel size: `1` is normal, `2` twice as big. It also grows with the board's `scale`. |
 | `lockTimeout` | `lock-timeout`, `seat-timeout`, `idle-timeout` | `90` | Seconds a seated player can leave their turn untouched before anyone can take their seat. A seat also frees up when its player leaves the space. `0` turns the timeout off. Unclaimed sides can be moved by anyone. The timer starts again with every new saved state, including one that only changes a seat. Each game gets the time from the internet when it loads (from firer.at, timeapi.io, utctime.app or timezone.io): then everyone times it from when that state was saved, by that saved internet time. While a device has no internet time, or when the state was saved by a device without it, that player times it from when their own game saw that state: someone who arrives mid-turn waits the full timeout from their arrival. If the device gets internet time later, a state saved with internet time is timed by that saved time again, so the seat can free up before a full timeout has passed since they arrived. |

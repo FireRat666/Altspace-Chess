@@ -258,7 +258,7 @@
 <tr><td><code>boardRotation</code></td><td><code>rotation</code>, <code>board-rotation</code></td><td><code>0 0 0</code></td><td>Board rotation in degrees (x y z).</td></tr>
 <tr><td><code>boardScale</code></td><td><code>scale</code>, <code>board-scale</code></td><td><code>1</code></td><td>Board scale: one number, or x y z.</td></tr>
 <tr><td><code>hideUI</code></td><td><code>hide-ui</code></td><td><code>false</code></td><td><code>true</code> hides the UI panel (turn, seats, Reset, Mute).</td></tr>
-<tr><td><code>scoreboardPosition</code></td><td><code>scoreboard-position</code>, <code>ui-position</code>, <code>panel-position</code></td><td><code>0 1 0</code></td><td>Position of the UI panel, relative to the board centre. <code>0 0 0</code> uses the default. The panel turns to face each player.</td></tr>
+<tr><td><code>scoreboardPosition</code></td><td><code>scoreboard-position</code>, <code>ui-position</code>, <code>panel-position</code></td><td><code>0 1 0</code></td><td>Position of the UI panel, relative to the board centre. <code>0 0 0</code> uses the default. The panel turns to face each player. Each player can move their own copy with the bar under it.</td></tr>
 <tr><td><code>scoreboardRotation</code></td><td><code>scoreboard-rotation</code>, <code>ui-rotation</code>, <code>panel-rotation</code></td><td><code>0 0 0</code></td><td>UI panel rotation.</td></tr>
 <tr><td><code>scoreboardScale</code></td><td><code>scoreboard-scale</code>, <code>ui-scale</code>, <code>panel-scale</code></td><td><code>1</code></td><td>UI panel size: <code>1</code> is normal, <code>2</code> twice as big. It also grows with the board's <code>scale</code>.</td></tr>
 <tr><td><code>lockTimeout</code></td><td><code>lock-timeout</code>, <code>seat-timeout</code>, <code>idle-timeout</code></td><td><code>90</code></td><td>Seconds a seated player can leave their turn untouched before anyone can take their seat. A seat also frees up when its player leaves the space. <code>0</code> turns the timeout off. Unclaimed sides can be moved by anyone.</td></tr>
@@ -286,6 +286,7 @@
         <ul>
           <li>Full chess rules, with legal move checking (by <a href="https://github.com/jhlywa/chess.js" target="_blank">chess.js</a>)</li>
           <li>A floating panel that turns to face you, showing whose turn it is, with seats, Reset, Mute and an <strong>(i)</strong> info button</li>
+          <li>A bar under the panel moves it: click the bar, take the panel where you want it, and click again to put it down. On desktop the scroll wheel brings it closer or sends it further. Each player moves only their own copy, until they reload the world</li>
           <li>Seat locking: claim White or Black so only you can move that side. While a game is under way, only its seated players can reset it (or anyone, once a seat is left idle or empty)</li>
           <li>Idle seats free up after <code>lock-timeout</code> seconds, or as soon as the player leaves the space</li>
           <li>Sound effects for moves, captures, check, castling, promotion and the end of the game, which fade with distance</li>
