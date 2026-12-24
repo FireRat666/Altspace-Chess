@@ -2590,6 +2590,9 @@
             return;
         }
 
+        // The cooldown first: a click it refuses mustn't take an idle seat below.
+        if (turnOnCooldown(side)) return;
+
         // Seat check: if a seat is claimed, only the seated player can move for that side.
         // If the player disconnected or is idle (>90s), allow another player to take over.
         if (side === 'w' && white) {
@@ -2617,8 +2620,6 @@
                 return;
             }
         }
-
-        if (turnOnCooldown(side)) return;
 
         if (!state.selectedSquare) {
             const piece = game.chess.get(squareId);
@@ -2709,8 +2710,9 @@
             await new Promise(resolve => setTimeout(resolve, 200));
         }
         const spaceState = scene.spaceState;
-        if (spaceState.protected && spaceState.protected[key]) return spaceState.protected[key];
+        // The same order as the change listener (public first: the games write there).
         if (spaceState.public && spaceState.public[key]) return spaceState.public[key];
+        if (spaceState.protected && spaceState.protected[key]) return spaceState.protected[key];
         return null;
     }
 
