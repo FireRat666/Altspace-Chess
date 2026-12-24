@@ -1008,7 +1008,8 @@
                 const rank = z + 1;
                 const squareId = `${file}${rank}`;
                 const isWhite = (x + z) % 2 === 1;
-                const xPos = (x * size) - state.offset;
+                // Column a is on White's left. Banter's space is left-handed: looking towards -z, as White does, left is +x.
+                const xPos = state.offset - (x * size);
                 const zPos = -((rank - 1) * size) + state.offset;
 
                 const tile = await createBanterObject(`Tile_${squareId}`, state.boardVisuals, new BS.Vector3(xPos, 0, zPos),
@@ -1032,7 +1033,8 @@
         const size = state.tileSize;
         const xIndex = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'].indexOf(squareId[0]);
         const rank = parseInt(squareId[1]);
-        const xPos = (xIndex * size) - state.offset;
+        // Column a is on White's left. Banter's space is left-handed: looking towards -z, as White does, left is +x.
+        const xPos = state.offset - (xIndex * size);
         const zPos = -((rank - 1) * size) + state.offset;
         // Base raising to sit on board. 
         return new BS.Vector3(xPos, 0.15, zPos);
